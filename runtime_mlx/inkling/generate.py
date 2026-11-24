@@ -150,6 +150,7 @@ def _prefill(
             drafter.push_context(taps, start_pos=pos0 + start)
             pending.extend(x for x in (*drafter.ctx_k, *drafter.ctx_v, drafter.f_rnn) if x is not None)
         mx.eval(*pending)
+        mx.clear_cache()
         start = end
 
 
@@ -221,7 +222,7 @@ class PromptCache:
         ids = list(prompt_ids)
         n = len(ids)
         drafting = drafter is not None
-        if self.max_entries <= 0 or n - 1 < max(1, self.min_tokens):
+        if (self.max_entries <= 0 and not getattr(self, "_disk_backed", False)) or n - 1 < max(1, self.min_tokens):
             return _prefill_prompt(m, ids, ordered=ordered, prefill_chunk=prefill_chunk,
                                    prompt_cache=None, tap_visits=tap_visits, drafter=drafter)
         owner = (m, drafter)
@@ -232,7 +233,7 @@ class PromptCache:
         if hit is not None:
             self._clock += 1
             hit["used"] = self._clock
-            cache = hit["cache"].clone()
+            cache = hit["cache"] if hit.get("_ephemeral") else hit["cache"].clone()
             if drafting:
                 drafter.restore_context(hit["drafter"])
             start = len(hit["tokens"])

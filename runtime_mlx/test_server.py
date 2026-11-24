@@ -581,6 +581,107 @@ def test_disk_prompt_cache_delta_round_trip() -> None:
         assert float(mx.abs(rc.conv_states[0][0] - c2.conv_states[0][0]).max()) == 0.0
 
 
+def test_serve_optimization_flags_and_windowed_drafter_cache() -> None:
+    import argparse
+    import tempfile
+    import mlx.core as mx
+    from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
+    from runtime_mlx.prompt_cache_disk import DiskPromptCache
+    from runtime_mlx.server import add_serve_args
+
+    p = argparse.ArgumentParser()
+    add_serve_args(p)
+    ns = p.parse_args([
+        "dummy-model",
+        "--max-thinking-tokens", "960",
+        "--draft-len", "4",
+        "--tree", "3-1",
+        "--ngram",
+        "--drafter-window", "4096",
+    ])
+    assert ns.max_thinking_tokens == 960
+    assert ns.draft_len == 4
+    assert ns.tree == "3-1"
+    assert ns.ngram is True
+    assert ns.drafter_window == 4096
+
+    # Verify DiskPromptCache restores shifted/windowed drafter layers cleanly (cur < ctx_len)
+    class TinyModel:
+        def __init__(self, tmp: Path):
+            self.packed_dir = tmp / "model"
+            self.packed_dir.mkdir(exist_ok=True)
+            (self.packed_dir / "manifest.json").write_text('{"v":1}')
+            self.cfg = Inkling2Config(
+                hidden_size=16, num_hidden_layers=1, vocab_size=64, unpadded_vocab_size=64,
+                num_attention_heads=2, num_key_value_heads=2, head_dim=8, d_rel=4, rel_extent=8,
+                local_layer_ids=(0,), sliding_window_size=4, n_layers_per_attn_res_block=1,
+                n_routed_experts=2, num_experts_per_tok=1, intermediate_size=8,
+                loop_start=1, loop_end=1, loop_passes=1,
+            )
+
+        def make_cache(self):
+            return Inkling2Cache(self.cfg)
+
+    class FakeDrafter:
+        def __init__(self, cur: int, ctx_len: int, val: float):
+            self.global_window = 4
+            self.ctx_k = [mx.full((1, 2, 8, 8), val, dtype=mx.float16)]
+            self.ctx_v = [mx.full((1, 2, 8, 8), val + 1.0, dtype=mx.float16)]
+            self._ctx_cur = [cur]
+            self._ctx_cap = [8]
+            self.ctx_len = ctx_len
+            self.f_rnn = mx.full((16,), val, dtype=mx.float32)
+
+        def context_state(self):
+            return {
+                "ctx_k": [mx.array(self.ctx_k[0])],
+                "ctx_v": [mx.array(self.ctx_v[0])],
+                "_ctx_cur": list(self._ctx_cur),
+                "_ctx_cap": list(self._ctx_cap),
+                "ctx_len": self.ctx_len,
+                "f_rnn": mx.array(self.f_rnn),
+            }
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        model = TinyModel(root)
+        d1 = FakeDrafter(cur=4, ctx_len=6, val=1.0)
+        dc = DiskPromptCache(root / "slots", max_entries=1, min_tokens=4, max_disk_gb=1.0)
+        dc._owner = (model, d1)
+        c1 = model.make_cache()
+        c1.seq_len = 6
+        c1.kv_is_sliding = [True]
+        c1.keys = [mx.ones((1, 2, 4, 8), dtype=mx.float32)]
+        c1.values = [mx.ones((1, 2, 4, 8), dtype=mx.float32)]
+        dc._store([1, 2, 3, 4, 5, 6], c1, d1)
+
+        d2 = FakeDrafter(cur=4, ctx_len=9, val=7.0)
+        c2 = model.make_cache()
+        c2.seq_len = 9
+        c2.kv_is_sliding = [True]
+        c2.keys = [mx.ones((1, 2, 4, 8), dtype=mx.float32) * 2.0]
+        c2.values = [mx.ones((1, 2, 4, 8), dtype=mx.float32) * 2.0]
+        dc._store([1, 2, 3, 4, 5, 6, 7, 8, 9], c2, d2)
+
+        dc2 = DiskPromptCache(root / "slots", max_entries=2, min_tokens=4, max_disk_gb=1.0)
+        dc2._owner = (model, d2)
+        hit = dc2._match([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], drafting=True)
+        assert hit is not None and hit["drafter"] is not None
+        ds = hit["drafter"]
+        assert ds["ctx_len"] == 9 and ds["_ctx_cur"] == [4]
+        assert float(mx.abs(ds["ctx_k"][0][:, :, :4, :] - 7.0).max()) == 0.0
+        assert float(mx.abs(ds["ctx_v"][0][:, :, :4, :] - 8.0).max()) == 0.0
+
+        # Verify disk-only mode (max_entries=0): zero RAM snapshots kept, restores cleanly without clone
+        dc0 = DiskPromptCache(root / "slots_diskonly", max_entries=0, min_tokens=4, max_disk_gb=1.0)
+        dc0._owner = (model, d1)
+        dc0._store([1, 2, 3, 4, 5, 6], c1, d1)
+        assert len(dc0) == 0
+        hit0 = dc0._match([1, 2, 3, 4, 5, 6, 7], drafting=True)
+        assert hit0 is not None and hit0.get("_ephemeral") is True and len(dc0) == 0
+        assert hit0["tokens"] == [1, 2, 3, 4, 5, 6]
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -594,6 +695,7 @@ def main() -> None:
     test_openai_responses_endpoint()
     test_repetition_guard()
     test_disk_prompt_cache_delta_round_trip()
+    test_serve_optimization_flags_and_windowed_drafter_cache()
     print("ALL LAMQ SERVE TESTS PASSED!", flush=True)
 
 

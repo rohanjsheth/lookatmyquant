@@ -723,6 +723,12 @@ class Engine:
         from .runtime import Runtime, detect_format, resolve_path
 
         self.args = args
+        cache_mb = getattr(args, "mlx_cache_limit_mb", None)
+        if cache_mb is None:
+            raw_cm = os.environ.get("LAMQ_MLX_CACHE_MB", "").strip()
+            cache_mb = int(raw_cm) if raw_cm else None
+        if cache_mb is not None and hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(max(0, int(cache_mb)) * 1024 * 1024)
         path = resolve_path(args.model)
         fmt = detect_format(path)
         if fmt != "inkling2-packed":
@@ -733,6 +739,8 @@ class Engine:
         self.hf = getattr(self.tok, "_tokenizer", self.tok)
         self.m = _unwrap_model(self.rt.model)
         self.drafter = self.rt.drafter
+        if self.drafter is not None and getattr(args, "drafter_window", None) is not None:
+            self.drafter.global_window = max(0, int(args.drafter_window))
         self.ids = {}
         for k, s in SPECIAL.items():
             i = self.hf.convert_tokens_to_ids(s)
@@ -745,7 +753,7 @@ class Engine:
 
             self.prompt_cache = DiskPromptCache(
                 cache_dir,
-                max_entries=max(1, int(args.prompt_cache or 2)),
+                max_entries=int(args.prompt_cache),
                 max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
             )
         elif args.prompt_cache:
@@ -806,11 +814,14 @@ class Engine:
         max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
         if max_tokens is None:
             max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
+        default_think_cap = getattr(self.args, "max_thinking_tokens", None)
+        max_thinking_tokens = _number(req, "max_thinking_tokens", default_think_cap, low=0, integer=True)
         return {
             "ids": ids,
             "effort": effort,
             "tool_names": tool_names,
             "max_tokens": min(max_tokens, ctx - len(ids)),
+            "max_thinking_tokens": max_thinking_tokens,
             "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
             "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
             "top_k": min(_number(req, "top_k", 0, low=0, integer=True), self.m.lm_head.order_mx.size),
@@ -831,12 +842,24 @@ class Engine:
             raise ClientGone()
         stats: dict[str, Any] = {}
         common = dict(max_tokens=job["max_tokens"], eos_ids={self.ids["eos"]}, temp=job["temp"], top_p=job["top_p"],
-                      top_k=job["top_k"], stats_out=stats, prefill_chunk=self.args.prefill_chunk,
+                      top_k=job["top_k"], max_thinking_tokens=job.get("max_thinking_tokens"), stats_out=stats,
+                      prefill_chunk=self.args.prefill_chunk,
                       prompt_cache=self.prompt_cache if job["use_cache"] else None)
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         if self.drafter is not None:
-            gen = stream_dspark(self.m, self.drafter, ids, **common)
+            tree = getattr(self.args, "tree", None)
+            if job["temp"] > 0.0:
+                tree = None
+            gen = stream_dspark(
+                self.m,
+                self.drafter,
+                ids,
+                draft_len=getattr(self.args, "draft_len", None),
+                tree=tree,
+                ngram=bool(getattr(self.args, "ngram", False)),
+                **common,
+            )
         else:
             gen = stream_serial(self.m, ids, **common)
         parser = OutputParser(self.hf, self.ids, job["tool_names"])
@@ -1589,11 +1612,23 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--context", type=int, default=32768, help="prompt + completion token limit (default 32768)")
     p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
     p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
+    p.add_argument("--max-thinking-tokens", type=int, default=None,
+                   help="optional cap on Inkling <|content_thinking|> tokens before forcing <|content_text|>")
     p.add_argument("--no-thinking", action="store_true",
                    help="CUDA only: force the none template setting and block the thinking-channel token")
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
-    p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
+    p.add_argument("--draft-len", type=int, default=None,
+                   help="MLX DSpark draft block length (2-8; default adaptive)")
+    p.add_argument("--tree", default=None,
+                   help="MLX DSpark greedy tree topology (e.g. 2-1, 3-1, 2-2, 3-2, 4-3; bypassed when temp > 0)")
+    p.add_argument("--ngram", action="store_true",
+                   help="MLX: enable lossless hybrid N-gram prompt lookup drafting alongside DSpark")
+    p.add_argument("--drafter-window", type=int, default=None,
+                   help="MLX: cap DSpark drafter global attention context to recent N tokens (0 = unlimited)")
+    p.add_argument("--mlx-cache-limit-mb", type=int, default=None,
+                   help="MLX: cap Metal allocator cache pool in MiB (reduces macOS swap pressure on 24 GB Macs)")
+    p.add_argument("--prompt-cache", type=int, default=0, help="in-memory prompt-prefix snapshots kept (0 = disk-only with --prompt-cache-dir)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
@@ -1612,9 +1647,27 @@ def serve(args: argparse.Namespace) -> int:
     if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0 and args.prefill_chunk >= -1
             and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "prompt_cache_gb", 20.0) >= 0):
         raise SystemExit("invalid server limits or sampling defaults")
+    max_think = getattr(args, "max_thinking_tokens", None)
+    if max_think is not None and max_think < 0:
+        raise SystemExit("--max-thinking-tokens must be >= 0")
+    draft_len = getattr(args, "draft_len", None)
+    if draft_len is not None and not (2 <= draft_len <= 8):
+        raise SystemExit("--draft-len must be between 2 and 8")
+    drafter_window = getattr(args, "drafter_window", None)
+    if drafter_window is not None and drafter_window < 0:
+        raise SystemExit("--drafter-window must be >= 0")
+    mlx_cache_mb = getattr(args, "mlx_cache_limit_mb", None)
+    if mlx_cache_mb is not None and mlx_cache_mb < 0:
+        raise SystemExit("--mlx-cache-limit-mb must be >= 0")
     if args.device == "mlx":
         if getattr(args, "no_thinking", False):
             raise SystemExit("--no-thinking requires a CUDA device")
+        tree = getattr(args, "tree", None)
+        if tree is not None:
+            from .inkling.drafter import TREE_TOPOLOGIES
+
+            if tree not in TREE_TOPOLOGIES:
+                raise SystemExit(f"--tree must be one of {tuple(TREE_TOPOLOGIES)}")
         engine_class = Engine
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
         from runtime_cuda.server import Engine as CudaEngine

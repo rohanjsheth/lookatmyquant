@@ -53,7 +53,9 @@ def _model_fingerprint(model: Any, drafter: Any = None) -> str:
         cfg = getattr(model, "cfg", None)
         h.update(repr(cfg).encode())
     kv_mode = getattr(getattr(model, "cfg", None), "global_kv_mode", "fp16")
-    h.update(f"|kv={kv_mode}|draft={drafter is not None}".encode())
+    dw = int(getattr(drafter, "global_window", 0) or 0) if drafter is not None else 0
+    dw_part = f"|dw={dw}" if dw > 0 else ""
+    h.update(f"|kv={kv_mode}|draft={drafter is not None}{dw_part}".encode())
     return h.hexdigest()[:24]
 
 
@@ -132,11 +134,16 @@ def _serialize_mlx_snapshot(
             else [0] * len(drafter_state["_ctx_cur"])
         )
         d_starts = []
+        d_ctx_len = int(drafter_state["ctx_len"])
         for i, (ck, cv) in enumerate(zip(drafter_state["ctx_k"], drafter_state["ctx_v"])):
             cur = int(drafter_state["_ctx_cur"][i])
-            prev = int(p_cur[i]) if i < len(p_cur) else 0
-            if prev > cur or prev < 0:
+            if cur < d_ctx_len:
+                # Shifted/windowed drafter layer: cannot use append-only delta.
                 prev = 0
+            else:
+                prev = int(p_cur[i]) if i < len(p_cur) else 0
+                if prev > cur or prev < 0:
+                    prev = 0
             d_starts.append(prev)
             if ck is not None and cur > prev:
                 tensors[f"d_ctx_k.{i}"] = mx.contiguous(ck[:, :, prev:cur, :])
@@ -248,6 +255,12 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
             caps[i] = cap
             for key_prefix, target in (("d_ctx_k", ctx_k), ("d_ctx_v", ctx_v)):
                 tk = f"{key_prefix}.{i}"
+                if int(dm["delta_starts"][i]) == 0 and tk in leaf_tensors:
+                    arr = leaf_tensors[tk]
+                    buf = mx.zeros((*arr.shape[:2], cap, arr.shape[-1]), dtype=arr.dtype)
+                    buf[:, :, : arr.shape[2], :] = arr
+                    target[i] = buf
+                    continue
                 parts = []
                 sample = None
                 for (m_step, _), t_step in zip(chain, loaded):
@@ -279,7 +292,9 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
 
 
 class DiskPromptCache(PromptCache):
-    """In-memory `PromptCache` backed by atomic delta-saved safetensors on disk."""
+    """In-memory or disk-only (`max_entries=0`) `PromptCache` backed by atomic delta-saved safetensors."""
+
+    _disk_backed = True
 
     def __init__(
         self,
@@ -290,7 +305,7 @@ class DiskPromptCache(PromptCache):
         max_disk_gb: float = 20.0,
         min_disk_grow: int = 1,
     ):
-        super().__init__(max_entries=max(1, max_entries), min_tokens=min_tokens)
+        super().__init__(max_entries=max(0, int(max_entries)), min_tokens=min_tokens)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_disk_bytes = int(max(0.0, float(max_disk_gb)) * (1 << 30))
@@ -395,9 +410,12 @@ class DiskPromptCache(PromptCache):
             pass
         self._clock += 1
         entry = {"tokens": list(disk_meta["tokens"]), "cache": cache, "drafter": d_state, "used": self._clock}
-        self._entries.append(entry)
-        self._entries.sort(key=lambda e: e["used"], reverse=True)
-        del self._entries[self.max_entries :]
+        if self.max_entries > 0:
+            self._entries.append(entry)
+            self._entries.sort(key=lambda e: e["used"], reverse=True)
+            del self._entries[self.max_entries :]
+        else:
+            entry["_ephemeral"] = True
         return entry
 
     def _store(self, tokens: list[int], cache, drafter=None) -> None:
@@ -440,6 +458,9 @@ class DiskPromptCache(PromptCache):
             _atomic_write_json(self._meta_path(eid), meta)
             self._disk_index[eid] = meta
             self._evict_disk()
+            del tensors, d_state
+            import mlx.core as mx
+            mx.clear_cache()
         except Exception as e:
             # Never fail a generation request because of a disk cache write error.
             print(f"[DiskPromptCache] save skipped: {e}", file=sys.stderr, flush=True)

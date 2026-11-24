@@ -163,7 +163,14 @@ class _QEmbedding:
 class DSparkDrafterMLX:
     """3-layer DSpark MTP block-8 drafter matching `thinkingmachines/Inkling-2-Mini` (`mtp.safetensors`)."""
 
-    def __init__(self, mtp_path: str | Path, config_path: str | Path, bits: int = 4, group_size: int = 64):
+    def __init__(
+        self,
+        mtp_path: str | Path,
+        config_path: str | Path,
+        bits: int = 4,
+        group_size: int = 64,
+        global_window: int | None = None,
+    ):
         raw_cfg = json.loads(Path(config_path).read_text())
         mc = raw_cfg["mtp_config"]
         tc = raw_cfg["text_config"]
@@ -177,6 +184,10 @@ class DSparkDrafterMLX:
         self.rope_theta = float(mc["rope_theta"])
         self.local_layers = set(mc["local_layer_ids"])
         self.window = int(mc["sliding_window_size"])
+        if global_window is None:
+            raw_gw = os.environ.get("LAMQ_DRAFTER_WINDOW", "0").strip()
+            global_window = int(raw_gw) if raw_gw else 0
+        self.global_window = max(0, int(global_window))
         self.block_size = int(mc["block_size"])
         self.markov_rank = int(mc["markov_rank"])
         self.target_layer_ids = tuple(mc["target_layer_ids"])
@@ -296,17 +307,25 @@ class DSparkDrafterMLX:
 
             cur = self._ctx_cur[i]
             need = cur + T + self.block_size
-            if i in self.local_layers and cur + T > self.window + 256 and self.ctx_k[i] is not None:
-                shift = cur - self.window
-                K_old, V_old = self.ctx_k[i], self.ctx_v[i]
-                new_cap = max(self._ctx_cap[i], ((self.window + T + self.block_size + 255) // 256) * 256)
-                K_new = mx.zeros((1, self.num_kv_heads, new_cap, self.head_dim), dtype=mx.float16)
-                V_new = mx.zeros((1, self.num_kv_heads, new_cap, self.head_dim), dtype=mx.float16)
-                K_new[:, :, : self.window, :] = K_old[:, :, shift:cur, :]
-                V_new[:, :, : self.window, :] = V_old[:, :, shift:cur, :]
-                self.ctx_k[i], self.ctx_v[i], self._ctx_cap[i] = K_new, V_new, new_cap
-                cur = self.window
-                need = cur + T + self.block_size
+            win = self.window if i in self.local_layers else self.global_window
+            if win > 0 and cur + T > win + 256:
+                if T >= win:
+                    self._ensure_ctx_cap(i, win + self.block_size)
+                    self.ctx_k[i][:, :, :win, :] = k[:, :, T - win :, :]
+                    self.ctx_v[i][:, :, :win, :] = v[:, :, T - win :, :]
+                    self._ctx_cur[i] = win
+                    continue
+                if cur > win and self.ctx_k[i] is not None:
+                    shift = cur - win
+                    K_old, V_old = self.ctx_k[i], self.ctx_v[i]
+                    new_cap = max(self._ctx_cap[i], ((win + T + self.block_size + 255) // 256) * 256)
+                    K_new = mx.zeros((1, self.num_kv_heads, new_cap, self.head_dim), dtype=mx.float16)
+                    V_new = mx.zeros((1, self.num_kv_heads, new_cap, self.head_dim), dtype=mx.float16)
+                    K_new[:, :, :win, :] = K_old[:, :, shift:cur, :]
+                    V_new[:, :, :win, :] = V_old[:, :, shift:cur, :]
+                    self.ctx_k[i], self.ctx_v[i], self._ctx_cap[i] = K_new, V_new, new_cap
+                    cur = win
+                    need = cur + T + self.block_size
             self._ensure_ctx_cap(i, need)
             self.ctx_k[i][:, :, cur : cur + T, :] = k
             self.ctx_v[i][:, :, cur : cur + T, :] = v
@@ -336,7 +355,8 @@ class DSparkDrafterMLX:
             self._ensure_ctx_cap(i, cur + B_len)
             self.ctx_k[i][:, :, cur : cur + B_len, :] = k
             self.ctx_v[i][:, :, cur : cur + B_len, :] = v
-            lo = max(0, cur - self.window) if i in self.local_layers else 0
+            win = self.window if i in self.local_layers else self.global_window
+            lo = max(0, cur - win) if win > 0 else 0
             K_all = self.ctx_k[i][:, :, lo : cur + B_len, :]
             V_all = self.ctx_v[i][:, :, lo : cur + B_len, :]
             attn_out = mx.fast.scaled_dot_product_attention(q, K_all, V_all, scale=self._sdpa_scale)
@@ -402,7 +422,8 @@ class DSparkDrafterMLX:
             else mx.array([int(anchor_tok)], dtype=mx.int32)
         )
         anc_emb = embed_fn(anc_mx)[0, 0, :]
-        h = self._run_3layers(anc_emb)
+        trim = os.environ.get("LAMQ_DRAFTER_TRIM_BLEN") == "1"
+        h = self._run_3layers(anc_emb, n_toks=n_toks if trim else None)
 
         state = self._zero_state
         prev_tok = anc_mx
