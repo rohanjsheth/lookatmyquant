@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-MAX_REQUEST_BYTES = 1 << 20
+MAX_REQUEST_BYTES = 8 << 20
 MAX_CONNECTIONS = 8
 REQUEST_TIMEOUT = 15
 UI_PAGE = Path(__file__).with_name("chat.html")
