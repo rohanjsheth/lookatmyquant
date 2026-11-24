@@ -856,6 +856,7 @@ class Engine:
                 self.drafter,
                 ids,
                 draft_len=getattr(self.args, "draft_len", None),
+                spec_threshold=getattr(self.args, "spec_threshold", None),
                 tree=tree,
                 ngram=bool(getattr(self.args, "ngram", False)),
                 **common,
@@ -1620,6 +1621,8 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--draft-len", type=int, default=None,
                    help="MLX DSpark draft block length (2-8; default adaptive)")
+    p.add_argument("--spec-threshold", type=float, default=None,
+                   help="MLX DSpark per-round softmax confidence threshold (0-1, e.g. 0.65) to shrink verify width on uncertain tokens")
     p.add_argument("--tree", default=None,
                    help="MLX DSpark greedy tree topology (e.g. 2-1, 3-1, 2-2, 3-2, 4-3; bypassed when temp > 0)")
     p.add_argument("--ngram", action="store_true",
@@ -1653,6 +1656,9 @@ def serve(args: argparse.Namespace) -> int:
     draft_len = getattr(args, "draft_len", None)
     if draft_len is not None and not (2 <= draft_len <= 8):
         raise SystemExit("--draft-len must be between 2 and 8")
+    spec_thr = getattr(args, "spec_threshold", None)
+    if spec_thr is not None and not (0.0 <= spec_thr <= 1.0):
+        raise SystemExit("--spec-threshold must be between 0 and 1")
     drafter_window = getattr(args, "drafter_window", None)
     if drafter_window is not None and drafter_window < 0:
         raise SystemExit("--drafter-window must be >= 0")

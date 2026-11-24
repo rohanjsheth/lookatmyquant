@@ -772,6 +772,7 @@ def stream_dspark(
     eos_ids: set[int] | Sequence[int] = (200006,),
     adaptive: bool = True,
     draft_len: int | None = None,
+    spec_threshold: float | None = None,
     tree: str | None = None,
     temp: float = 0.0,
     top_p: float = 1.0,
@@ -789,6 +790,9 @@ def stream_dspark(
     """Stream hybrid N-gram + DSpark speculative decoding (exact greedy, tight-margin greedy, or exact unbiased `temp > 0`)."""
     if temp < 0.0:
         raise ValueError(f"temp must be >= 0, got {temp}")
+    if spec_threshold is not None and not (0.0 <= float(spec_threshold) <= 1.0):
+        raise ValueError(f"spec_threshold must be in [0, 1], got {spec_threshold}")
+    spec_thr = float(spec_threshold) if (spec_threshold is not None and float(spec_threshold) > 0.0) else 0.0
     th_state = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     eff_margin = _compile_margin(max_logit_gap, min_prob_ratio)
     if tree is not None and tree not in TREE_TOPOLOGIES:
@@ -1016,6 +1020,27 @@ def stream_dspark(
                 _async_eval_drafter_and_pending()
                 yield ser_chunk
                 continue
+
+            if (
+                spec_thr > 0.0
+                and round_source == "dspark"
+                and stochastic
+                and draft_gpu is not None
+                and draft_ord is not None
+                and q_probs is not None
+                and block_size > 2
+            ):
+                p_samp = q_probs[mx.arange(block_size - 1, dtype=mx.int32), draft_ord]
+                mx.eval(p_samp)
+                p_list = np.array(p_samp, dtype=np.float32).tolist()
+                eff_block = 2
+                while eff_block < block_size and p_list[eff_block - 2] >= spec_thr:
+                    eff_block += 1
+                if eff_block < block_size:
+                    draft_gpu = draft_gpu[:eff_block]
+                    draft_ord = draft_ord[: eff_block - 1]
+                    q_probs = q_probs[: eff_block - 1]
+                    block_size = eff_block
 
             base_pos = cache.seq_len
             cache.begin_spec_verify()
@@ -1326,6 +1351,7 @@ def generate_dspark(
     eos_ids: Sequence[int] = (200006,),
     adaptive: bool = True,
     draft_len: int | None = None,
+    spec_threshold: float | None = None,
     tree: str | None = None,
     temp: float = 0.0,
     top_p: float = 1.0,
@@ -1348,6 +1374,7 @@ def generate_dspark(
         eos_ids=eos_ids,
         adaptive=adaptive,
         draft_len=draft_len,
+        spec_threshold=spec_threshold,
         tree=tree,
         temp=temp,
         top_p=top_p,
