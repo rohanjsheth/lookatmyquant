@@ -131,11 +131,32 @@ def request_tools(req: dict) -> tuple[list, set[str]]:
     return tools or [], tool_names
 
 
-def normalize_messages(msgs: Any) -> list[dict]:
+def _extract_image_source(part: dict) -> Any:
+    """Extract a `data:...` URL, file path, or raw base64 data URL from OpenAI / Anthropic / Responses image blocks."""
+    if "image_url" in part:
+        iu = part["image_url"]
+        if isinstance(iu, dict) and isinstance(iu.get("url"), str):
+            return iu["url"]
+        if isinstance(iu, str):
+            return iu
+    if isinstance(part.get("url"), str):
+        return part["url"]
+    src = part.get("source")
+    if isinstance(src, dict):
+        if src.get("type") == "base64" and isinstance(src.get("data"), str):
+            mt = src.get("media_type") or "image/png"
+            return f"data:{mt};base64,{src['data']}"
+        if src.get("type") == "url" and isinstance(src.get("url"), str):
+            return src["url"]
+    raise RequestError(400, "image block must include image_url.url, url, or base64 source.data")
+
+
+def normalize_messages(msgs: Any, *, images_out: list[Any] | None = None) -> list[dict]:
     """Convert OpenAI chat messages into the shape Inkling's chat template expects.
 
     The template wants tool-call arguments as objects (OpenAI sends JSON strings), plain-string
-    content, and `reasoning_content` on assistant turns to replay earlier thinking.
+    content (or structured parts with `{"type": "image"}` when `images_out` is provided), and
+    `reasoning_content` on assistant turns to replay earlier thinking.
     """
     if not isinstance(msgs, list) or not msgs:
         raise RequestError(400, "messages must be a non-empty list")
@@ -148,18 +169,27 @@ def normalize_messages(msgs: Any) -> list[dict]:
             raise RequestError(400, f"unsupported role: {m.get('role')!r}")
         content = m.get("content")
         if isinstance(content, list):
-            parts = []
+            parts: list[Any] = []
+            has_img = False
             for p in content:
                 if isinstance(p, str):
-                    parts.append(p)
+                    parts.append({"type": "text", "text": p})
                 elif isinstance(p, dict) and p.get("type") in (None, "text", "input_text"):
                     part = p.get("text")
                     if not isinstance(part, str):
                         raise RequestError(400, "text content parts require a string")
-                    parts.append(part)
+                    parts.append({"type": "text", "text": part})
                 elif isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
-                    parts.append("[image omitted: this server is text-only]")
-            content = "".join(parts)
+                    if images_out is not None and role in ("user", "tool"):
+                        images_out.append(_extract_image_source(p))
+                        parts.append({"type": "image"})
+                        has_img = True
+                    else:
+                        parts.append({"type": "text", "text": "[image omitted: this server is text-only]"})
+            if has_img:
+                content = parts
+            else:
+                content = "".join(p["text"] for p in parts)
         elif content is None:
             content = ""
         elif not isinstance(content, str):
@@ -335,26 +365,40 @@ def anthropic_to_openai(req: dict) -> dict:
             out_msgs.append(am)
         else:
             # User turn: Anthropic sends `tool_result` blocks inside user messages; split into tool + user turns.
-            user_parts: list[str] = []
+            user_parts: list[Any] = []
+            has_img = False
             for blk in content:
                 if not isinstance(blk, dict):
                     raise RequestError(400, "content blocks must be objects")
                 btype = blk.get("type")
                 if btype == "tool_result":
                     if user_parts:
-                        out_msgs.append({"role": "user", "content": "".join(user_parts)})
-                        user_parts = []
-                    out_msgs.append({
-                        "role": "tool",
-                        "tool_call_id": str(blk.get("tool_use_id") or ""),
-                        "content": _anthropic_text_blocks(blk.get("content", "")),
-                    })
+                        out_msgs.append({"role": "user", "content": user_parts if has_img else "".join(p["text"] for p in user_parts)})
+                        user_parts, has_img = [], False
+                    tr_content = blk.get("content", "")
+                    if isinstance(tr_content, list) and any(isinstance(b, dict) and b.get("type") == "image" for b in tr_content):
+                        tr_norm = []
+                        for b in tr_content:
+                            if isinstance(b, str):
+                                tr_norm.append({"type": "text", "text": b})
+                            elif isinstance(b, dict) and b.get("type") == "text":
+                                tr_norm.append({"type": "text", "text": str(b.get("text", ""))})
+                            elif isinstance(b, dict) and b.get("type") == "image":
+                                tr_norm.append(b)
+                        out_msgs.append({"role": "tool", "tool_call_id": str(blk.get("tool_use_id") or ""), "content": tr_norm})
+                    else:
+                        out_msgs.append({
+                            "role": "tool",
+                            "tool_call_id": str(blk.get("tool_use_id") or ""),
+                            "content": _anthropic_text_blocks(tr_content),
+                        })
                 elif btype == "text":
-                    user_parts.append(str(blk.get("text", "")))
+                    user_parts.append({"type": "text", "text": str(blk.get("text", ""))})
                 elif btype == "image":
-                    user_parts.append("[image omitted: this server is text-only]")
+                    user_parts.append(blk)
+                    has_img = True
             if user_parts or not out_msgs or out_msgs[-1]["role"] != "tool":
-                out_msgs.append({"role": "user", "content": "".join(user_parts)})
+                out_msgs.append({"role": "user", "content": user_parts if has_img else "".join(p["text"] for p in user_parts)})
 
     oai: dict[str, Any] = {"messages": out_msgs, "_endpoint": "messages"}
     if "max_tokens" in req:
@@ -496,7 +540,7 @@ def responses_to_openai(req: dict) -> dict:
                         elif isinstance(p, dict) and p.get("type") in (None, "text", "input_text", "output_text"):
                             norm_parts.append({"type": "text", "text": str(p.get("text", ""))})
                         elif isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
-                            norm_parts.append({"type": "image"})
+                            norm_parts.append(p)
                     content = norm_parts
                 msg: dict[str, Any] = {"role": role, "content": content}
                 if role == "assistant" and pending_reasoning:
@@ -739,6 +783,9 @@ class Engine:
         self.hf = getattr(self.tok, "_tokenizer", self.tok)
         self.m = _unwrap_model(self.rt.model)
         self.drafter = self.rt.drafter
+        self.model_dir = path
+        self._vision_model = None
+        self._vision_path = self._resolve_vision_path(getattr(args, "vision", "auto"))
         if self.drafter is not None and getattr(args, "drafter_window", None) is not None:
             self.drafter.global_window = max(0, int(args.drafter_window))
         self.ids = {}
@@ -760,16 +807,45 @@ class Engine:
             self.prompt_cache = PromptCache(max_entries=args.prompt_cache)
         else:
             self.prompt_cache = None
-        log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}) in "
+        vis_note = f", vision lazy ({self._vision_path.name})" if self._vision_path is not None else ""
+        log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{vis_note}) in "
             f"{time.perf_counter() - t:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB")
+
+    @staticmethod
+    def _resolve_vision_path(spec: str | None) -> Path | None:
+        if not spec or str(spec).strip().lower() in ("off", "none", "false", "0"):
+            return None
+        from .inkling.vision import DEFAULT_VISION_CACHE_DIR
+
+        if str(spec).strip().lower() == "auto":
+            for name in ("inkling2-mini-vision-8bit.safetensors", "inkling2-mini-vision-bf16.safetensors"):
+                cand = DEFAULT_VISION_CACHE_DIR / name
+                if cand.exists():
+                    return cand
+            return None
+        p = Path(str(spec)).expanduser()
+        if not p.exists():
+            raise SystemExit(f"--vision path not found: {p}")
+        return p
+
+    def _get_vision(self):
+        if self._vision_model is None:
+            if self._vision_path is None:
+                raise RequestError(400, "vision weights not configured (pass --vision or download vision weights)")
+            from .inkling.vision import Inkling2VisionMLX
+
+            t0 = time.perf_counter()
+            self._vision_model = Inkling2VisionMLX.from_safetensors(self._vision_path, self.model_dir / "config.json")
+            log(f"lazy-loaded vision tower {self._vision_path.name} in {time.perf_counter() - t0:.2f}s")
+        return self._vision_model
 
     def _repeat_guard_enabled(self) -> bool:
         if getattr(self.args, "no_repeat_guard", False):
             return False
         return os.environ.get("LAMQ_REPEAT_GUARD", "1").strip() not in ("0", "false", "no", "off")
 
-    def _apply_template(self, req: dict, *, tokenize: bool, guard: bool = False):
-        messages = normalize_messages(req.get("messages"))
+    def _apply_template(self, req: dict, *, tokenize: bool, guard: bool = False, images_out: list[Any] | None = None):
+        messages = normalize_messages(req.get("messages"), images_out=images_out)
         if guard and self._repeat_guard_enabled():
             messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
         tools, tool_names = request_tools(req)
@@ -801,10 +877,52 @@ class Engine:
 
     def prepare(self, req: dict) -> dict:
         """Validate and tokenize a request before sending any response bytes."""
-        enc, effort, tool_names = self._apply_template(dict(req, add_generation_prompt=True), tokenize=True, guard=True)
+        raw_images: list[Any] | None = [] if getattr(self, "_vision_path", None) is not None else None
+        enc, effort, tool_names = self._apply_template(
+            dict(req, add_generation_prompt=True), tokenize=True, guard=True, images_out=raw_images
+        )
         if isinstance(enc, dict) or hasattr(enc, "input_ids"):
             enc = enc["input_ids"]
         ids = [int(x) for x in enc]
+        cache_key_ids: list[int] | None = None
+        image_spans: list[dict[str, Any]] | None = None
+        if raw_images:
+            from .inkling.vision import IMAGE_TOKEN_ID, load_image_and_hash
+
+            decoded = []
+            for src in raw_images:
+                try:
+                    img, sha16 = load_image_and_hash(src)
+                except Exception as e:
+                    raise RequestError(400, f"invalid image input: {e}") from e
+                w, h = img.size
+                rows, cols = math.ceil(h / 40), math.ceil(w / 40)
+                decoded.append((img, sha16, rows * cols))
+
+            expanded_ids: list[int] = []
+            expanded_keys: list[int] = []
+            image_spans = []
+            img_idx = 0
+            for tid in ids:
+                if tid == IMAGE_TOKEN_ID:
+                    if img_idx >= len(decoded):
+                        raise RequestError(400, "more image placeholders than images")
+                    img, sha16, count = decoded[img_idx]
+                    img_idx += 1
+                    start_pos = len(expanded_ids)
+                    expanded_ids.extend([IMAGE_TOKEN_ID] * count)
+                    # Unique negative token ID per image hash so DiskPromptCache never collides across images
+                    neg_key = -(int(sha16[:8], 16) & 0x7FFFFFFF) - 1
+                    expanded_keys.extend([neg_key] * count)
+                    image_spans.append({"start": start_pos, "count": count, "image": img, "sha": sha16})
+                else:
+                    expanded_ids.append(tid)
+                    expanded_keys.append(tid)
+            if img_idx != len(decoded):
+                raise RequestError(400, "more images than image placeholders")
+            ids = expanded_ids
+            cache_key_ids = expanded_keys
+
         ctx = self.args.context
         if not ids:
             raise RequestError(400, "chat template produced no tokens")
@@ -818,6 +936,8 @@ class Engine:
         max_thinking_tokens = _number(req, "max_thinking_tokens", default_think_cap, low=0, integer=True)
         return {
             "ids": ids,
+            "cache_key_ids": cache_key_ids,
+            "image_spans": image_spans,
             "effort": effort,
             "tool_names": tool_names,
             "max_tokens": min(max_tokens, ctx - len(ids)),
@@ -841,10 +961,29 @@ class Engine:
         if gone():
             raise ClientGone()
         stats: dict[str, Any] = {}
+        image_spans = job.get("image_spans")
+        encode_image_fn = None
+        if image_spans:
+            from .inkling.vision import preprocess_images
+
+            def _encode_span(sp: dict[str, Any]):
+                tv0 = time.perf_counter()
+                vis = self._get_vision()
+                pv, grid = preprocess_images([sp["image"]])
+                emb = vis(pv, grid)
+                mx.eval(emb)
+                log(f"vision encoded {sp['count']} img tokens ({sp['sha'][:8]}) in {(time.perf_counter() - tv0) * 1e3:.0f} ms")
+                return emb
+
+            encode_image_fn = _encode_span
+
         common = dict(max_tokens=job["max_tokens"], eos_ids={self.ids["eos"]}, temp=job["temp"], top_p=job["top_p"],
                       top_k=job["top_k"], max_thinking_tokens=job.get("max_thinking_tokens"), stats_out=stats,
                       prefill_chunk=self.args.prefill_chunk,
-                      prompt_cache=self.prompt_cache if job["use_cache"] else None)
+                      prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                      cache_key_ids=job.get("cache_key_ids"),
+                      image_spans=image_spans,
+                      encode_image_fn=encode_image_fn)
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         if self.drafter is not None:
@@ -1631,6 +1770,8 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
                    help="MLX: cap DSpark drafter global attention context to recent N tokens (0 = unlimited)")
     p.add_argument("--mlx-cache-limit-mb", type=int, default=None,
                    help="MLX: cap Metal allocator cache pool in MiB (reduces macOS swap pressure on 24 GB Macs)")
+    p.add_argument("--vision", default="auto",
+                   help="MLX: path to Inkling-2 vision safetensors, 'auto' (default, lazy-load cached 8-bit/BF16), or 'off'")
     p.add_argument("--prompt-cache", type=int, default=0, help="in-memory prompt-prefix snapshots kept (0 = disk-only with --prompt-cache-dir)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")

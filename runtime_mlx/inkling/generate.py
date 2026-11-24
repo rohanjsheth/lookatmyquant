@@ -98,6 +98,36 @@ def _prefill_step(length: int, chunk: int | None) -> int:
     return min(_PREFILL_DEFAULT_STEP, max(256, available // _PREFILL_BYTES_PER_TOKEN))
 
 
+def _chunk_inputs_embeds(
+    m: Inkling2LoopPackedMLX,
+    chunk_ids: Sequence[int],
+    chunk_abs_start: int,
+    image_spans: Sequence[dict[str, Any]] | None,
+    encode_image_fn=None,
+) -> mx.array | None:
+    """Build `[T, H]` embeddings with image slots scattered in, ONLY for chunks overlapping an uncached image."""
+    if not image_spans:
+        return None
+    c_start = chunk_abs_start
+    c_end = c_start + len(chunk_ids)
+    overlapping = [sp for sp in image_spans if int(sp["start"]) < c_end and (int(sp["start"]) + int(sp["count"])) > c_start]
+    if not overlapping:
+        return None
+    h = m.embed(chunk_ids)[0]  # [T, H]
+    for sp in overlapping:
+        emb = sp.get("embeds")
+        if emb is None:
+            if encode_image_fn is None:
+                raise RuntimeError("image_spans provided without precomputed embeds or encode_image_fn")
+            emb = encode_image_fn(sp)
+            sp["embeds"] = emb
+        s0 = int(sp["start"])
+        lo = max(c_start, s0)
+        hi = min(c_end, s0 + int(sp["count"]))
+        h[lo - c_start : hi - c_start] = emb[lo - s0 : hi - s0].astype(h.dtype)
+    return h
+
+
 def _prefill(
     m: Inkling2LoopPackedMLX,
     prompt_ids: Sequence[int],
@@ -109,6 +139,8 @@ def _prefill(
     drafter: DSparkDrafterMLX | None = None,
     pos0: int = 0,
     output_head: bool = True,
+    image_spans: Sequence[dict[str, Any]] | None = None,
+    encode_image_fn=None,
 ):
     """Prefill `prompt_ids` into `cache`, `prefill_chunk` tokens per forward pass.
 
@@ -138,10 +170,13 @@ def _prefill(
             fwd = m.forward_ordered_logits if ordered else m.forward_argmax
         else:
             fwd = state_only
+        chunk = ids[start:end]
+        emb = _chunk_inputs_embeds(m, chunk, pos0 + start, image_spans, encode_image_fn)
+        kw_emb = {"inputs_embeds": emb} if emb is not None else {}
         if tap_visits:
-            out, cache, taps = fwd(ids[start:end], cache=cache, tap_visits=tap_visits)
+            out, cache, taps = fwd(chunk, cache=cache, tap_visits=tap_visits, **kw_emb)
         else:
-            out, cache = fwd(ids[start:end], cache=cache)
+            out, cache = fwd(chunk, cache=cache, **kw_emb)
             taps = None
         if last:
             return out, cache, taps, pos0 + start
@@ -213,6 +248,9 @@ class PromptCache:
         prefill_chunk: int | None = PREFILL_CHUNK,
         tap_visits: tuple[int, ...] = (),
         drafter: DSparkDrafterMLX | None = None,
+        cache_key_ids: Sequence[int] | None = None,
+        image_spans: Sequence[dict[str, Any]] | None = None,
+        encode_image_fn=None,
     ):
         """Like `_prefill` on a fresh cache, reusing a snapshot when one matches.
 
@@ -220,16 +258,18 @@ class PromptCache:
         every prompt token except the returned `taps`, which the caller pushes at `taps_start`.
         """
         ids = list(prompt_ids)
+        key_ids = list(cache_key_ids) if cache_key_ids is not None else ids
         n = len(ids)
         drafting = drafter is not None
         if (self.max_entries <= 0 and not getattr(self, "_disk_backed", False)) or n - 1 < max(1, self.min_tokens):
             return _prefill_prompt(m, ids, ordered=ordered, prefill_chunk=prefill_chunk,
-                                   prompt_cache=None, tap_visits=tap_visits, drafter=drafter)
+                                   prompt_cache=None, tap_visits=tap_visits, drafter=drafter,
+                                   image_spans=image_spans, encode_image_fn=encode_image_fn)
         owner = (m, drafter)
         if self._owner is None or any(a is not b for a, b in zip(owner, self._owner)):
             self.clear()
             self._owner = owner
-        hit = self._match(ids, drafting)
+        hit = self._match(key_ids, drafting)
         if hit is not None:
             self._clock += 1
             hit["used"] = self._clock
@@ -246,14 +286,16 @@ class PromptCache:
             _, cache, taps, taps_start = _prefill(
                 m, ids[start : n - 1], cache, ordered=False, prefill_chunk=prefill_chunk,
                 tap_visits=tap_visits, drafter=drafter, pos0=start, output_head=False,
+                image_spans=image_spans, encode_image_fn=encode_image_fn,
             )
             if drafting:
                 drafter.push_context(taps, start_pos=taps_start)
-            self._store(ids[: n - 1], cache, drafter)
+            self._store(key_ids[: n - 1], cache, drafter)
             start = n - 1
         out, cache, taps, taps_start = _prefill(
             m, ids[start:], cache, ordered=ordered, prefill_chunk=prefill_chunk,
             tap_visits=tap_visits, drafter=drafter, pos0=start,
+            image_spans=image_spans, encode_image_fn=encode_image_fn,
         )
         return out, cache, taps, taps_start, (len(hit["tokens"]) if hit is not None else 0)
 
@@ -267,16 +309,21 @@ def _prefill_prompt(
     prompt_cache: PromptCache | None,
     tap_visits: tuple[int, ...] = (),
     drafter: DSparkDrafterMLX | None = None,
+    cache_key_ids: Sequence[int] | None = None,
+    image_spans: Sequence[dict[str, Any]] | None = None,
+    encode_image_fn=None,
 ):
     """Prefill a whole prompt from scratch, or through `prompt_cache`. Returns `(out, cache, taps, taps_start, reused)`."""
     if prompt_cache is not None:
         return prompt_cache.prefill(
-            m, prompt_ids, ordered=ordered, prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter
+            m, prompt_ids, ordered=ordered, prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter,
+            cache_key_ids=cache_key_ids, image_spans=image_spans, encode_image_fn=encode_image_fn,
         )
     if drafter is not None:
         drafter.reset()
     out, cache, taps, taps_start = _prefill(
-        m, prompt_ids, m.make_cache(), ordered=ordered, prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter
+        m, prompt_ids, m.make_cache(), ordered=ordered, prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter,
+        image_spans=image_spans, encode_image_fn=encode_image_fn,
     )
     return out, cache, taps, taps_start, 0
 
@@ -620,6 +667,9 @@ def stream_serial(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
+    cache_key_ids: Sequence[int] | None = None,
+    image_spans: Sequence[dict[str, Any]] | None = None,
+    encode_image_fn=None,
 ) -> Iterator[list[int]]:
     """Stream single-token serial generation from a packed Inkling-2-Mini model."""
     if temp < 0.0:
@@ -638,11 +688,17 @@ def stream_serial(
     try:
         t0 = time.perf_counter()
         if greedy:
-            nxt_mx, cache, _, _, reused = _prefill_prompt(m, prompt_ids, ordered=False, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache)
+            nxt_mx, cache, _, _, reused = _prefill_prompt(
+                m, prompt_ids, ordered=False, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
+                cache_key_ids=cache_key_ids, image_spans=image_spans, encode_image_fn=encode_image_fn,
+            )
             nxt_mx = nxt_mx[0, -1]
             nxt = int(nxt_mx)
         else:
-            ord_logits, cache, _, _, reused = _prefill_prompt(m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache)
+            ord_logits, cache, _, _, reused = _prefill_prompt(
+                m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
+                cache_key_ids=cache_key_ids, image_spans=image_spans, encode_image_fn=encode_image_fn,
+            )
             nxt_mx = _sample_ordered_gpu(
                 ord_logits[0, -1], m.lm_head.order_mx, cap=m.lm_head.cap, temp=temp, top_p=top_p, top_k=top_k
             )
@@ -786,6 +842,9 @@ def stream_dspark(
     stats_out: dict[str, Any] | None = None,
     prefill_chunk: int | None = PREFILL_CHUNK,
     prompt_cache: PromptCache | None = None,
+    cache_key_ids: Sequence[int] | None = None,
+    image_spans: Sequence[dict[str, Any]] | None = None,
+    encode_image_fn=None,
 ) -> Iterator[list[int]]:
     """Stream hybrid N-gram + DSpark speculative decoding (exact greedy, tight-margin greedy, or exact unbiased `temp > 0`)."""
     if temp < 0.0:
@@ -839,6 +898,7 @@ def stream_dspark(
             first_ord_logits, cache, taps, taps_start, reused = _prefill_prompt(
                 m, prompt_ids, ordered=True, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
                 tap_visits=tap_ids, drafter=drafter,
+                cache_key_ids=cache_key_ids, image_spans=image_spans, encode_image_fn=encode_image_fn,
             )
             first_mx = _sample_ordered_gpu(
                 first_ord_logits[0, -1], m.lm_head.order_mx, cap=m.lm_head.cap, temp=temp, top_p=top_p, top_k=top_k
@@ -849,6 +909,7 @@ def stream_dspark(
             first_mx, cache, taps, taps_start, reused = _prefill_prompt(
                 m, prompt_ids, ordered=False, prefill_chunk=prefill_chunk, prompt_cache=prompt_cache,
                 tap_visits=tap_ids, drafter=drafter,
+                cache_key_ids=cache_key_ids, image_spans=image_spans, encode_image_fn=encode_image_fn,
             )
             first_mx = first_mx[0, -1]
             mx.eval(first_mx, taps)

@@ -1825,9 +1825,13 @@ class Inkling2LoopPackedMLX:
         tap_visits: tuple[int, ...] = (),
         tree_spec: dict | None = None,
         skip_logits: bool = False,
+        inputs_embeds: mx.array | None = None,
     ):
         cfg = self.cfg
-        h = self.embed(input_ids)[0]  # [T, 2304]
+        if inputs_embeds is not None:
+            h = inputs_embeds[0] if inputs_embeds.ndim == 3 else inputs_embeds  # [T, 2304]
+        else:
+            h = self.embed(input_ids)[0]  # [T, 2304]
         T = int(h.shape[0])
         q_pos0 = cache.seq_len
         blocks_cat: mx.array | None = None
@@ -1959,13 +1963,20 @@ class Inkling2LoopPackedMLX:
         tap_visits: tuple[int, ...] = (),
         tree_spec: dict | None = None,
         skip_logits: bool = False,
+        inputs_embeds: mx.array | None = None,
     ):
         if cache is None:
             cache = self.make_cache()
         if self._fast:
-            return self._forward_core_fast(input_ids, cache, all_logits=all_logits, argmax_only=argmax_only, ordered_only=ordered_only, tap_visits=tap_visits, tree_spec=tree_spec, skip_logits=skip_logits)
+            return self._forward_core_fast(
+                input_ids, cache, all_logits=all_logits, argmax_only=argmax_only, ordered_only=ordered_only,
+                tap_visits=tap_visits, tree_spec=tree_spec, skip_logits=skip_logits, inputs_embeds=inputs_embeds,
+            )
         cfg = self.cfg
-        h = self.embed(input_ids)
+        if inputs_embeds is not None:
+            h = inputs_embeds if inputs_embeds.ndim == 3 else inputs_embeds[None, :, :]
+        else:
+            h = self.embed(input_ids)
         T = h.shape[1]
         position_ids = mx.arange(cache.seq_len, cache.seq_len + T, dtype=mx.int32)[None, :]
         block_states: list[mx.array] = []
@@ -2052,26 +2063,26 @@ class Inkling2LoopPackedMLX:
             return out, cache, taps
         return out, cache
 
-    def forward(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = ()):
-        return self._forward_core(input_ids, cache=cache, all_logits=False, argmax_only=False, tap_visits=tap_visits)
+    def forward(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, all_logits=False, argmax_only=False, tap_visits=tap_visits, inputs_embeds=inputs_embeds)
 
-    def forward_all_logits(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), tree_spec: dict | None = None):
-        return self._forward_core(input_ids, cache=cache, all_logits=True, argmax_only=False, tap_visits=tap_visits, tree_spec=tree_spec)
+    def forward_all_logits(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), tree_spec: dict | None = None, inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, all_logits=True, argmax_only=False, tap_visits=tap_visits, tree_spec=tree_spec, inputs_embeds=inputs_embeds)
 
-    def forward_ordered_logits(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = ()):
-        return self._forward_core(input_ids, cache=cache, all_logits=False, argmax_only=False, ordered_only=True, tap_visits=tap_visits)
+    def forward_ordered_logits(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, all_logits=False, argmax_only=False, ordered_only=True, tap_visits=tap_visits, inputs_embeds=inputs_embeds)
 
-    def forward_all_ordered_logits(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), tree_spec: dict | None = None):
-        return self._forward_core(input_ids, cache=cache, all_logits=True, argmax_only=False, ordered_only=True, tap_visits=tap_visits, tree_spec=tree_spec)
+    def forward_all_ordered_logits(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), tree_spec: dict | None = None, inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, all_logits=True, argmax_only=False, ordered_only=True, tap_visits=tap_visits, tree_spec=tree_spec, inputs_embeds=inputs_embeds)
 
-    def forward_argmax(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = ()):
-        return self._forward_core(input_ids, cache=cache, all_logits=False, argmax_only=True, tap_visits=tap_visits)
+    def forward_argmax(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, all_logits=False, argmax_only=True, tap_visits=tap_visits, inputs_embeds=inputs_embeds)
 
-    def forward_all_argmax(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), tree_spec: dict | None = None):
-        return self._forward_core(input_ids, cache=cache, all_logits=True, argmax_only=True, tap_visits=tap_visits, tree_spec=tree_spec)
+    def forward_all_argmax(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), tree_spec: dict | None = None, inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, all_logits=True, argmax_only=True, tap_visits=tap_visits, tree_spec=tree_spec, inputs_embeds=inputs_embeds)
 
-    def forward_prefill_chunk(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = ()):
-        return self._forward_core(input_ids, cache=cache, tap_visits=tap_visits, skip_logits=True)
+    def forward_prefill_chunk(self, input_ids: list[int] | np.ndarray | mx.array, cache: Inkling2Cache | None = None, tap_visits: tuple[int, ...] = (), inputs_embeds: mx.array | None = None):
+        return self._forward_core(input_ids, cache=cache, tap_visits=tap_visits, skip_logits=True, inputs_embeds=inputs_embeds)
 
 
 class Inkling2MLXModel:
