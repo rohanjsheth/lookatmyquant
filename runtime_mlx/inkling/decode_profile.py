@@ -317,6 +317,21 @@ def load_stack(args, need_drafter: bool):
 # ----------------------------------------------------------------------------- SDPA kernel toggle
 
 
+def _set_kernels(v: dict[str, Any]) -> None:
+    """Apply a variant's kernel toggles: mma (SDPA), rht (fused RHT-out), moe (0 = pre-retune M4 MoE dispatch)."""
+    from . import fast_kernels as fk
+
+    _set_mma(v.get("mma"))
+    fk._RHT_OUT_FAST = bool(v.get("rht", 1))
+    fk._MOE_OVERRIDE.pop("legacy", None)
+    if v.get("moe", 1) == 0:
+        fk._MOE_OVERRIDE["legacy"] = 1
+
+
+def _reset_kernels() -> None:
+    _set_kernels({})
+
+
 def _set_mma(mode: Any) -> None:
     """Force the MMA SDPA path on (1) / off (0), or `None` to follow `LAMQ_SDPA_MMA`."""
     from . import fast_kernels as fk
@@ -875,13 +890,13 @@ def _run_variants(name, ids, max_tokens, pc, variants, run_once, tok, args, expe
     for rep in range(args.e2e_reps):
         for v in variants:
             vn = _variant_name(v)
-            _set_mma(v.get("mma"))
+            _set_kernels(v)
             try:
                 mx.random.seed(args.seed + rep)
                 mx.reset_peak_memory()
                 stats, out_ids = run_once(ids, max_tokens, pc, None, draft_len=v.get("dl"), short_draft_len=v.get("sdl"))
             finally:
-                _set_mma(None)
+                _reset_kernels()
             per[vn].append(stats)
             full = tok.decode(out_ids)
             texts[vn].append(full[-400:])
@@ -939,7 +954,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompts", default="chat,code_write,code_edit,agent_30k", help="built-ins: chat, code_write, code_edit, agent_30k, agent_60k, recall_200k")
     ap.add_argument("--prompts-file", default=None, help="extra JSONL prompts: {name, messages|prompt, max_tokens}")
     ap.add_argument("--e2e-reps", type=int, default=3)
-    ap.add_argument("--variants", default=None, help="e2e A/B, interleaved per rep, e.g. mma=0:dl=4,mma=1:dl=4,mma=1:dl=5 (first = baseline)")
+    ap.add_argument("--variants", default=None, help="e2e A/B, interleaved per rep, e.g. mma=0:rht=0:moe=0:dl=4,mma=1:dl=4:sdl=6 (keys mma/rht/moe/dl/sdl; first = baseline)")
     ap.add_argument("--mma", choices=("env", "off", "on", "ab"), default="env", help="micro: SDPA kernel; ab = old and MMA at every point")
     ap.add_argument("--max-tokens", type=int, default=None, help="override every prompt's max_tokens")
     ap.add_argument("--seed", type=int, default=0)

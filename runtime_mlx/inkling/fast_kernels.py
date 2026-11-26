@@ -2786,7 +2786,8 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...]):
     )
 
 
-# Test hook for tuning the decode MoE dispatch (keys: t1_sg, t1_ntg, t1_rps, t1_lpr, g_sg, g_rps, g_ntg, g_lpr, stage_rtr).
+# Test hook for tuning the decode MoE dispatch (keys: t1_sg, t1_ntg, t1_rps, t1_lpr, g_sg, g_rps, g_ntg, g_lpr, stage_rtr,
+# legacy = the pre-retune M4 parameters).
 _MOE_OVERRIDE: dict[str, int] = {}
 
 
@@ -2915,6 +2916,8 @@ class UnifiedMoESide:
         if n_slots <= 8 and not sorted_in and not sorted_out:
             # M4-family (applegpu_g16) tuned on an M4 Pro by replaying a real T=1 forward's 96 MoE calls: 1.11x vs (4, 60, rps 4).
             sg, ntg, rps_1 = (8, 480, 2) if _is_m4() else (8, 160, 4)
+            if ov.get("legacy") and _is_m4():  # pre-retune M4 dispatch, for A/B only
+                sg, ntg, rps_1 = 4, 60, 4
             sg, ntg, rps_1 = int(ov.get("t1_sg", sg)), int(ov.get("t1_ntg", ntg)), int(ov.get("t1_rps", rps_1))
             lpr_1 = ov.get("t1_lpr")
             lpr_1 = int(lpr_1) if (lpr_1 is not None and self.n_cols % (int(lpr_1) * 16) == 0) else None
@@ -2942,6 +2945,9 @@ class UnifiedMoESide:
                 sg_g, rps_g = 8, 2
                 lpr_g = 16 if self.n_cols % 256 == 0 else 8
                 ntg_g = 640
+                if ov.get("legacy"):  # pre-retune M4 dispatch, for A/B only
+                    lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
+                    ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
             sg_g, rps_g = int(ov.get("g_sg", sg_g)), int(ov.get("g_rps", rps_g))
