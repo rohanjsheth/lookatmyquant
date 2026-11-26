@@ -661,6 +661,51 @@ def test_mma_sdpa_tree_matches_fused_kernel() -> None:
         fk._SDPA_SPLIT_OVERRIDE.update(saved)
 
 
+def test_tree_rrs_walk_is_exact() -> None:
+    """Monte Carlo: temp > 0 tree verification (`tree_rrs_walk` + `tree_final_sample_gpu`) emits exactly p."""
+    from runtime_mlx.inkling.generate import tree_final_sample_gpu, tree_rrs_walk
+
+    V, K, N = 24, 6, 6000
+    rng = np.random.default_rng(11)
+    parents = (-1, 0, 1, 0, 0, 4)
+    T = len(parents)
+    children = [[c for c in range(1, T) if parents[c] == n] for n in range(T)]
+
+    def softmax(x):
+        e = np.exp(x - x.max(-1, keepdims=True))
+        return e / e.sum(-1, keepdims=True)
+
+    p_root = softmax(rng.normal(0, 1.3, V))
+    P2 = softmax(rng.normal(0, 1.3, (V, V)))
+    C0 = rng.choice(V, K, replace=False)
+    C1 = rng.choice(V, K, replace=False)
+    q_root = softmax(rng.normal(0, 1.0, K))
+    Q1 = softmax(rng.normal(0, 1.0, (K, K)))
+    mx.random.seed(3)
+    first = np.zeros(V)
+    for _ in range(N):
+        cidx, tok = [-1] * T, [-1] * T
+        for n in range(T):
+            if children[n]:
+                q = q_root if n == 0 else Q1[cidx[n]]
+                order = np.argsort(-(np.log(q) - np.log(-np.log(rng.random(K)))))
+                for c, ci in zip(children[n], order):
+                    cidx[c], tok[c] = int(ci), int((C0 if n == 0 else C1)[ci])
+        q_nodes, pc_nodes = np.zeros((T, K)), np.zeros((T, K))
+        for n in range(T):
+            if children[n]:
+                q_nodes[n] = q_root if n == 0 else Q1[cidx[n]]
+                pc_nodes[n] = (p_root if n == 0 else P2[tok[n]])[C0 if n == 0 else C1]
+        path, fin, r_c, m = tree_rrs_walk(children, cidx, q_nodes, pc_nodes, rng.random(32))
+        if len(path) > 1:
+            first[tok[path[1]]] += 1
+        else:
+            first[int(tree_final_sample_gpu(mx.array(p_root.astype(np.float32)), mx.array(C0.astype(np.int32)), r_c, m).item())] += 1
+    tv = 0.5 * np.abs(first / N - p_root).sum()
+    noise = 0.5 * np.sqrt(2 / np.pi) * np.sqrt(p_root * (1 - p_root) / N).sum()
+    assert tv < 2.0 * noise, (tv, noise)
+
+
 def test_rht_out_fast_matches_generic() -> None:
     """The one-launch Kronecker RHT-out kernel matches `rht_apply_out` for every Inkling output width."""
     from runtime_mlx.inkling import fast_kernels as fk
@@ -1051,6 +1096,7 @@ def main() -> None:
     test_compressed_global_kv()
     test_mma_sdpa_matches_fused_kernel()
     test_mma_sdpa_tree_matches_fused_kernel()
+    test_tree_rrs_walk_is_exact()
     test_rht_out_fast_matches_generic()
     test_compressed_global_kv_snapshot_isolation()
     test_nvfp4_unified_moe_all_modes()

@@ -1236,6 +1236,61 @@ class PackedLMHead:
 
         return _draft_sample
 
+    def get_draft_head_raw_topk(
+        self,
+        max_buckets: int = 5,
+        bits: int = 4,
+        *,
+        full_vocab: bool = False,
+    ):
+        """Batched raw pre-softcap top-k scorer for DFlash 2's `CandidateSelector`.
+
+        Input `h: [R, H]` -> `(cand_ids: int32[R, k], cand_ord: int32[R, k], raw_vals: float32[R, k])`,
+        where `cand_ord` are indices in bucket-ordered space (`order_mx[cand_ord] == cand_ids`).
+        Uses fast 2-stage block argpartition over either the 32K 4-bit shortlist (`full_vocab=False`)
+        or the full 200,058-row packed head (`full_vocab=True`).
+        """
+        def _topk_2stage(logits: mx.array, k: int, block: int = 256) -> mx.array:
+            rows, v = int(logits.shape[0]), int(logits.shape[-1])
+            nb = (v + block - 1) // block
+            if nb < 4 * k:
+                return mx.argpartition(logits, kth=-k, axis=-1)[:, -k:].astype(mx.int32)
+            pad = nb * block - v
+            if pad:
+                logits = mx.concatenate(
+                    [logits, mx.full((rows, pad), -float("inf"), dtype=logits.dtype)], axis=1
+                )
+            blocks = logits.reshape(rows, nb, block)
+            best = mx.argpartition(mx.max(blocks, axis=-1), kth=-k, axis=-1)[:, -k:]  # [R, k]
+            cand = mx.take_along_axis(blocks, best[..., None], axis=1).reshape(rows, k * block)
+            pos = mx.argpartition(cand, kth=-k, axis=-1)[:, -k:]  # [R, k]
+            idx = (mx.take_along_axis(best, pos // block, axis=1) * block + (pos % block)).astype(mx.int32)
+            return mx.minimum(idx, v - 1)
+
+        if full_vocab or not self._fast:
+            order_mx = self.order_mx
+
+            def _raw_topk_full(h: mx.array, k: int = 16) -> tuple[mx.array, mx.array, mx.array]:
+                raw = self._ordered_logits(h.reshape(-1, self.hidden_size).astype(mx.float32))
+                ord_idx = _topk_2stage(raw, k)
+                vals = mx.take_along_axis(raw, ord_idx, axis=-1).astype(mx.float32)
+                return order_mx[ord_idx].astype(mx.int32), ord_idx, vals
+
+            return _raw_topk_full
+
+        wq_all, sc_all, bi_all, order_sub, qbits = self._ensure_draft_head(max_buckets, bits)
+
+        def _raw_topk_shortlist(h: mx.array, k: int = 16) -> tuple[mx.array, mx.array, mx.array]:
+            raw = mx.quantized_matmul(
+                h.reshape(-1, 2304).astype(mx.float16), wq_all, sc_all, bi_all,
+                transpose=True, group_size=64, bits=qbits,
+            )  # [R, S]
+            ord_idx = _topk_2stage(raw, k)
+            vals = mx.take_along_axis(raw, ord_idx, axis=-1).astype(mx.float32)
+            return order_sub[ord_idx].astype(mx.int32), ord_idx, vals
+
+        return _raw_topk_shortlist
+
 
 # ----------------------------------------------------------------------------- Decoder Layer & Full Looped Model
 

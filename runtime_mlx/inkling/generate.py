@@ -9,6 +9,7 @@ from typing import Any, Iterator, Sequence
 import mlx.core as mx
 import numpy as np
 
+from .dflash2 import DYNAMIC_TREE_WIDTHS
 from .drafter import TREE_TOPOLOGIES, DSparkDrafterMLX
 from .fast_kernels import make_tree_spec
 from .model import Inkling2LoopPackedMLX, Inkling2MLXModel, logits_to_probs, softcap
@@ -561,7 +562,7 @@ def verify_spec_sample_gpu(
     ordered_logits: mx.array,
     order_mx: mx.array,
     draft_ord: mx.array,
-    q_probs: mx.array | None,
+    q_probs: mx.array | tuple | None,
     *,
     cap: float | None,
     temp: float,
@@ -570,7 +571,8 @@ def verify_spec_sample_gpu(
 ) -> tuple[mx.array, mx.array]:
     """Exact Chen/Leviathan unbiased speculative sampling verification on GPU in bucket-ordered space.
 
-    Handles both shortlist/full `q_probs: float32[K, S]` (`S <= V`, aligned with `ordered_logits[:, :S]`)
+    Handles dense shortlist/full `q_probs: float32[K, S]` (`S <= V`, aligned with `ordered_logits[:, :S]`),
+    sparse DFlash 2 `("sparse", cand_ord: int32[K, M], q_rows: float32[K, M], q_d: float32[K])`,
     and one-hot N-gram drafts (`q_probs=None`, `q(x) = 1[x == draft_ord]`). Computes the residual
     `max(0, p_row - q_row)` ONLY for the single selected row `p_ord[k_match]` and returns scalar
     `(k_match_i32, final_tok_i32)` with zero CPU syncs.
@@ -584,7 +586,13 @@ def verify_spec_sample_gpu(
     rows = mx.arange(K, dtype=mx.int32)
     draft_ord_i32 = draft_ord.reshape(K).astype(mx.int32)
     p_d = p_ord[rows, draft_ord_i32]  # [K]
-    q_d = q_probs[rows, draft_ord_i32] if q_probs is not None else mx.ones((K,), dtype=mx.float32)
+    is_sparse = isinstance(q_probs, tuple) and len(q_probs) == 4 and q_probs[0] == "sparse"
+    if is_sparse:
+        q_d = q_probs[3].reshape(K).astype(mx.float32)
+    elif q_probs is not None:
+        q_d = q_probs[rows, draft_ord_i32]
+    else:
+        q_d = mx.ones((K,), dtype=mx.float32)
 
     # Strict `<` guarantees `p_d == 0` is NEVER accepted (even if `u == 0.0`).
     u = mx.random.uniform(shape=(K,), dtype=mx.float32)
@@ -595,7 +603,16 @@ def verify_spec_sample_gpu(
     rej_idx = mx.minimum(k_match, K - 1)
     p_row = p_ord[k_match]  # [V]
 
-    if q_probs is not None:
+    if is_sparse:
+        _, cand_ord, q_rows, _ = q_probs
+        q_full = mx.put_along_axis(
+            mx.zeros((V,), dtype=mx.float32),
+            cand_ord[rej_idx].astype(mx.int32),
+            q_rows[rej_idx].astype(mx.float32),
+            axis=0,
+        )
+        res_row = mx.maximum(p_row - q_full, 0.0)
+    elif q_probs is not None:
         S = int(q_probs.shape[1])
         q_sel = q_probs[rej_idx]  # [S]
         if S == V:
@@ -613,6 +630,73 @@ def verify_spec_sample_gpu(
     final_ord = mx.random.categorical(log_dist).astype(mx.int32)
     final_tok = order_mx[final_ord].astype(mx.int32)
     return k_match, final_tok
+
+
+def tree_rrs_walk(
+    children: Sequence[Sequence[int]],
+    child_cidx: Sequence[int],
+    q_nodes: np.ndarray,
+    pc_nodes: np.ndarray,
+    uniforms: np.ndarray,
+) -> tuple[list[int], int, np.ndarray | None, float]:
+    """Lossless multi-draft tree verification by recursive rejection sampling (sampling without replacement).
+
+    Each node `n` drafted its children (in `children[n]` order) by sampling WITHOUT replacement from the
+    proposal `q_nodes[n]` over a K-candidate set; `child_cidx[c]` is child `c`'s index in its parent's
+    candidate set. `pc_nodes[n]` is the target distribution `p_n` restricted to that candidate set
+    (`p_n` is the target conditional given the path to `n`). Walking from the root, a node's children are
+    tried in order: accept child `x` w.p. `min(1, p_i(x) / q_i(x))`; on rejection the target becomes the
+    residual `norm(max(0, p_i - q_i))` and `x` is removed from the proposal (`q_{i+1} = norm(q_i - x)`),
+    which keeps the emitted token exactly `~ p_n`. Because proposals live on the candidate set, the
+    residual is tracked as `r_C` (K values) plus a scalar `m` scaling `p_n` outside the set.
+
+    Returns `(accepted_path, final_node, r_C, m)`: the final token is drawn at `final_node`, from `p_n`
+    itself when `r_C is None` (the walk reached a leaf) and otherwise from the residual `x -> r_C[x]` on
+    the candidate set and `m * p_n(x)` elsewhere (every child of `final_node` was rejected).
+    """
+    path = [0]
+    cur = 0
+    ui = 0
+    while True:
+        kids = children[cur]
+        if not kids:
+            return path, cur, None, 1.0
+        r_c = pc_nodes[cur].astype(np.float64).copy()
+        out_p = max(0.0, 1.0 - float(r_c.sum()))
+        m = 1.0
+        q = q_nodes[cur].astype(np.float64).copy()
+        nxt = -1
+        for c in kids:
+            x = int(child_cidx[c])
+            q_sum = float(q.sum())
+            z = float(r_c.sum()) + m * out_p
+            if q_sum <= 0.0 or z <= 0.0:
+                break
+            q_i = q / q_sum
+            p_x = r_c[x] / z
+            if uniforms[ui] * q_i[x] < p_x:  # strict: never accept p_x == 0
+                ui += 1
+                nxt = c
+                break
+            ui += 1
+            r_c = np.maximum(r_c / z - q_i, 0.0)
+            m = m / z
+            q[x] = 0.0
+        if nxt < 0:
+            return path, cur, r_c, m
+        path.append(nxt)
+        cur = nxt
+
+
+def tree_final_sample_gpu(p_row: mx.array, cset: mx.array, r_c: np.ndarray | None, m: float) -> mx.array:
+    """Draw the final token (bucket-ordered index) at the walk's last node: from `p_row` or from the residual."""
+    if r_c is None:
+        dist = p_row
+    else:
+        dist = p_row * float(m)
+        dist = mx.put_along_axis(dist, cset.astype(mx.int32), mx.array(r_c.astype(np.float32)), axis=0)
+    log_dist = mx.where(dist > 0.0, mx.log(mx.maximum(dist, 1e-38)), -float("inf"))
+    return mx.random.categorical(log_dist).astype(mx.int32)
 
 
 def verify_margin_greedy_gpu(
@@ -856,10 +940,24 @@ def stream_dspark(
     spec_thr = float(spec_threshold) if (spec_threshold is not None and float(spec_threshold) > 0.0) else 0.0
     th_state = _ThinkCapState(max_thinking_tokens) if max_thinking_tokens is not None else None
     eff_margin = _compile_margin(max_logit_gap, min_prob_ratio)
-    if tree is not None and tree not in TREE_TOPOLOGIES:
-        raise ValueError(f"Unknown tree topology {tree!r}; expected one of {tuple(TREE_TOPOLOGIES)}")
-    if temp > 0.0 and (eff_margin > 0.0 or tree is not None):
-        raise ValueError("temp > 0 cannot be combined with max_logit_gap/min_prob_ratio or tree verification")
+    is_dflash2 = getattr(drafter, "drafter_kind", "") == "dflash2"
+    dynamic_tree_n: int | None = None
+    if tree is not None:
+        if tree in DYNAMIC_TREE_WIDTHS:
+            if not is_dflash2:
+                raise ValueError(f"Dynamic best-first tree {tree!r} requires a DFlash 2 drafter")
+            dynamic_tree_n = DYNAMIC_TREE_WIDTHS[tree]
+        elif tree not in TREE_TOPOLOGIES:
+            raise ValueError(
+                f"Unknown tree topology {tree!r}; expected one of {(*TREE_TOPOLOGIES, *DYNAMIC_TREE_WIDTHS)}"
+            )
+    if temp > 0.0 and eff_margin > 0.0:
+        raise ValueError("temp > 0 cannot be combined with max_logit_gap/min_prob_ratio")
+    if temp > 0.0 and tree is not None and not (is_dflash2 and tree in TREE_TOPOLOGIES):
+        raise ValueError(
+            "temp > 0 tree verification needs a DFlash 2 drafter and a static topology "
+            f"{tuple(TREE_TOPOLOGIES)} (lossless recursive rejection sampling over its candidate lattice)"
+        )
 
     m = _unwrap_model(model)
     eos = set(int(x) for x in eos_ids)
@@ -879,13 +977,20 @@ def stream_dspark(
     short_until = int(short_draft_until)
     short_rounds = 0
     ngram_cap = max(2, min(int(ngram_max_draft), 8))
-    tree_spec = make_tree_spec(TREE_TOPOLOGIES[tree]) if tree is not None else None
-    tree_parents_mx = mx.array(np.array(TREE_TOPOLOGIES[tree][1:], dtype=np.int32)) if tree is not None else None
+    tree_spec = make_tree_spec(TREE_TOPOLOGIES[tree]) if (tree is not None and dynamic_tree_n is None) else None
+    tree_parents_mx = (
+        mx.array(np.array(TREE_TOPOLOGIES[tree][1:], dtype=np.int32))
+        if (tree is not None and dynamic_tree_n is None)
+        else None
+    )
 
     draft_head = None
     draft_head_topk = None
     draft_head_sampler = None
-    if stochastic:
+    dflash_head = None
+    if is_dflash2:
+        dflash_head = m.lm_head.get_draft_head_raw_topk(full_vocab=bool(getattr(drafter, "full_vocab_head", False)))
+    elif stochastic:
         draft_head_sampler = m.lm_head.get_draft_head_sampler(temp=temp, top_p=top_p, top_k=top_k)
     elif tree_spec is not None:
         draft_head_topk = m.lm_head.get_draft_head_topk()
@@ -976,54 +1081,89 @@ def stream_dspark(
         serial_cooldown = 0
         serial_burst_len = 8
 
-        # Pending planned next step: (source, draft_gpu, draft_list, draft_ord, q_probs, block_size)
+        # Pending planned next step: (source, draft_gpu, draft_list, draft_ord, q_probs, dyn_tree, block_size)
         pending_source: str | None = None
         pending_draft: mx.array | None = None
         pending_draft_list: list[int] | None = None
         pending_draft_ord: mx.array | None = None
-        pending_q_probs: mx.array | None = None
+        pending_q_probs: mx.array | tuple | None = None
+        pending_dyn_tree: tuple[mx.array, mx.array, mx.array, mx.array] | None = None
         pending_block_size: int = cur_block
 
-        def _plan_next_draft() -> tuple[str, mx.array | None, list[int] | None, mx.array | None, mx.array | None, int]:
+        def _plan_next_draft():
             nonlocal short_rounds
             in_cooldown = adaptive and serial_cooldown > 0
             blk = cur_block
             if short_block is not None and cache.seq_len < short_until:
                 blk = short_block
             if ngram_idx is not None:
-                # Require high-precision suffix match + continuation so boilerplate never preempts DSpark.
+                # Require high-precision suffix match + continuation so boilerplate never preempts DSpark/DFlash2.
                 mn = max(3, min(5, int(ngram_min_match)))
                 ng_list = ngram_idx.propose(anchor, max_draft=ngram_cap, min_cont=mn, eos=eos, min_n=mn)
                 if ng_list is not None:
                     ng_mx = mx.array(ng_list, dtype=mx.int32)
                     ng_ord = m.lm_head.inv_order[ng_mx[1:]] if stochastic else None
-                    return "ngram", ng_mx, ng_list, ng_ord, None, len(ng_list)
+                    return "ngram", ng_mx, ng_list, ng_ord, None, None, len(ng_list)
             if in_cooldown:
-                return "serial", None, None, None, None, 1
+                return "serial", None, None, None, None, None, 1
             if short_block is not None and blk == short_block != cur_block and tree is None:
                 short_rounds += 1
+            if is_dflash2:
+                if stochastic and tree_spec is not None:
+                    d_ids, tree_q = drafter.propose_tree_sample_gpu(
+                        anchor, m.embed, dflash_head, topology=tree, temp=temp
+                    )
+                    return "dspark", d_ids, None, None, tree_q, None, tree_spec["T"]
+                if stochastic:
+                    d_ids, d_ord, q_p = drafter.propose_sample_gpu(
+                        anchor, m.embed, dflash_head, draft_len=blk, temp=temp
+                    )
+                    return "dspark", d_ids, None, d_ord, q_p, None, blk
+                if dynamic_tree_n is not None:
+                    d_ids, d_par, d_dep, d_mask, d_lag = drafter.propose_best_first_tree_gpu(
+                        anchor, m.embed, dflash_head, n_nodes=dynamic_tree_n
+                    )
+                    return "dspark", d_ids, None, None, None, (d_par, d_dep, d_mask, d_lag), dynamic_tree_n + 1
+                if tree_spec is not None:
+                    d_ids = drafter.propose_tree8_gpu(anchor, m.embed, dflash_head, topology=tree)
+                    return "dspark", d_ids, None, None, None, None, tree_spec["T"]
+                d_ids = drafter.propose_gpu(anchor, m.embed, dflash_head, draft_len=blk)
+                return "dspark", d_ids, None, None, None, None, blk
             if stochastic:
                 d_ids, d_ord, q_p = drafter.propose_sample_gpu(
                     anchor, m.embed, draft_head_sampler, draft_len=blk
                 )
-                return "dspark", d_ids, None, d_ord, q_p, blk
+                return "dspark", d_ids, None, d_ord, q_p, None, blk
             if tree_spec is not None:
                 d_ids = drafter.propose_tree8_gpu(anchor, m.embed, draft_head_topk, topology=tree)
-                return "dspark", d_ids, None, None, None, tree_spec["T"]
+                return "dspark", d_ids, None, None, None, None, tree_spec["T"]
             d_ids = drafter.propose_gpu(anchor, m.embed, draft_head, draft_len=blk)
-            return "dspark", d_ids, None, None, None, blk
+            return "dspark", d_ids, None, None, None, None, blk
+
+        def _collect_pending_arrays(
+            d_arr, d_ord, q_p, d_tree
+        ) -> list[mx.array]:
+            out: list[mx.array] = []
+            if d_arr is not None:
+                out.append(d_arr)
+            if d_ord is not None:
+                out.append(d_ord)
+            if isinstance(q_p, tuple):
+                out.extend(x for x in q_p if isinstance(x, mx.array))
+            elif q_p is not None:
+                out.append(q_p)
+            if d_tree is not None:
+                out.extend(d_tree)
+            return out
 
         def _async_eval_drafter_and_pending() -> None:
             eval_list: list[mx.array] = [drafter.f_rnn]
             eval_list.extend(x for x in drafter.ctx_k if x is not None)
             eval_list.extend(x for x in drafter.ctx_v if x is not None)
             if pending_source == "dspark":
-                if pending_draft is not None:
-                    eval_list.append(pending_draft)
-                if pending_draft_ord is not None:
-                    eval_list.append(pending_draft_ord)
-                if pending_q_probs is not None:
-                    eval_list.append(pending_q_probs)
+                eval_list.extend(
+                    _collect_pending_arrays(pending_draft, pending_draft_ord, pending_q_probs, pending_dyn_tree)
+                )
             elif pending_source == "ngram" and pending_draft_ord is not None:
                 eval_list.append(pending_draft_ord)
             mx.async_eval(*eval_list)
@@ -1037,10 +1177,13 @@ def stream_dspark(
                     pending_draft_list,
                     pending_draft_ord,
                     pending_q_probs,
+                    pending_dyn_tree,
                     pending_block_size,
                 ) = _plan_next_draft()
                 if pending_source == "dspark":
-                    init_eval = [x for x in (pending_draft, pending_draft_ord, pending_q_probs) if x is not None]
+                    init_eval = _collect_pending_arrays(
+                        pending_draft, pending_draft_ord, pending_q_probs, pending_dyn_tree
+                    )
                     if init_eval:
                         mx.async_eval(*init_eval)
 
@@ -1049,12 +1192,14 @@ def stream_dspark(
             draft_list = pending_draft_list
             draft_ord = pending_draft_ord
             q_probs = pending_q_probs
+            dyn_tree = pending_dyn_tree
             block_size = pending_block_size
             pending_source = None
             pending_draft = None
             pending_draft_list = None
             pending_draft_ord = None
             pending_q_probs = None
+            pending_dyn_tree = None
 
             if round_source == "serial":
                 if stochastic:
@@ -1095,6 +1240,7 @@ def stream_dspark(
                         pending_draft_list,
                         pending_draft_ord,
                         pending_q_probs,
+                        pending_dyn_tree,
                         pending_block_size,
                     ) = _plan_next_draft()
                 _async_eval_drafter_and_pending()
@@ -1110,7 +1256,10 @@ def stream_dspark(
                 and q_probs is not None
                 and block_size > 2
             ):
-                p_samp = q_probs[mx.arange(block_size - 1, dtype=mx.int32), draft_ord]
+                if isinstance(q_probs, tuple) and len(q_probs) == 4 and q_probs[0] == "sparse":
+                    p_samp = q_probs[3]
+                else:
+                    p_samp = q_probs[mx.arange(block_size - 1, dtype=mx.int32), draft_ord]
                 mx.eval(p_samp)
                 p_list = np.array(p_samp, dtype=np.float32).tolist()
                 eff_block = 2
@@ -1119,13 +1268,53 @@ def stream_dspark(
                 if eff_block < block_size:
                     draft_gpu = draft_gpu[:eff_block]
                     draft_ord = draft_ord[: eff_block - 1]
-                    q_probs = q_probs[: eff_block - 1]
+                    if isinstance(q_probs, tuple) and len(q_probs) == 4 and q_probs[0] == "sparse":
+                        q_probs = (
+                            "sparse",
+                            q_probs[1][: eff_block - 1],
+                            q_probs[2][: eff_block - 1],
+                            q_probs[3][: eff_block - 1],
+                        )
+                    else:
+                        q_probs = q_probs[: eff_block - 1]
                     block_size = eff_block
 
             base_pos = cache.seq_len
             cache.begin_spec_verify()
 
-            if stochastic:
+            if stochastic and round_source == "dspark" and isinstance(q_probs, tuple) and q_probs[0] == "tree":
+                # Lossless temp > 0 tree: one tree-masked verify, recursive rejection sampling down the tree
+                # (CPU, on the K-candidate restrictions of p), final token from p or the residual (GPU).
+                _, child_cidx_mx, q_nodes_mx, cset_mx = q_probs
+                ord_logits, cache, ver_taps = m.forward_all_ordered_logits(
+                    draft_gpu, cache=cache, tap_visits=tap_ids, tree_spec=tree_spec
+                )
+                p_all = logits_to_probs(softcap(ord_logits[0], m.lm_head.cap), temp=temp, top_p=top_p, top_k=top_k)
+                pc_mx = mx.take_along_axis(p_all, cset_mx, axis=1)
+                u_mx = mx.random.uniform(shape=(block_size * int(cset_mx.shape[1]),), dtype=mx.float32)
+                mx.eval(draft_gpu, pc_mx, q_nodes_mx, child_cidx_mx, u_mx, ver_taps)
+                draft_block = np.array(draft_gpu, dtype=np.int32).tolist()
+                accepted_path, fin_node, r_c, m_out = tree_rrs_walk(
+                    tree_spec["children"],
+                    np.array(child_cidx_mx, dtype=np.int32).tolist(),
+                    np.array(q_nodes_mx, dtype=np.float32),
+                    np.array(pc_mx, dtype=np.float32),
+                    np.array(u_mx, dtype=np.float32),
+                )
+                fin_ord = tree_final_sample_gpu(p_all[fin_node], cset_mx[fin_node], r_c, m_out)
+                final_tok = int(m.lm_head.order_mx[fin_ord].item())
+                k_match = len(accepted_path) - 1
+                is_contiguous = accepted_path == list(range(len(accepted_path)))
+                if not is_contiguous:
+                    branch_hits += 1
+                taps_commit = (
+                    ver_taps[: len(accepted_path)]
+                    if is_contiguous
+                    else ver_taps[mx.array(np.array(accepted_path, dtype=np.int32))]
+                )
+                raw = [draft_block[n] for n in accepted_path[1:]] + [final_tok]
+                commit_fn = lambda ap=accepted_path, bs=block_size: cache.commit_tree_verify(ap, bs)
+            elif stochastic:
                 ord_logits, cache, ver_taps = m.forward_all_ordered_logits(
                     draft_gpu, cache=cache, tap_visits=tap_ids
                 )
@@ -1151,10 +1340,18 @@ def stream_dspark(
                 taps_commit = ver_taps[:k_commit]
                 raw = draft_block[1 : k_match + 1] + [final_tok]
                 commit_fn = lambda kc=k_commit, bs=block_size: cache.commit_spec_verify(kc, bs)
-            elif tree_spec is not None and round_source == "dspark":
+            elif (tree_spec is not None or dyn_tree is not None) and round_source == "dspark":
+                if dyn_tree is not None:
+                    d_par, d_dep, d_mask, d_lag = dyn_tree
+                    cur_tree_spec = {"T": block_size, "depth_mx": d_dep, "mask_mx": d_mask, "lag_mx": d_lag}
+                    cur_parents_mx = d_par[1:]
+                else:
+                    d_par = None
+                    cur_tree_spec = tree_spec
+                    cur_parents_mx = tree_parents_mx
                 if eff_margin > 0.0:
                     ord_logits, cache, ver_taps = m.forward_all_ordered_logits(
-                        draft_gpu, cache=cache, tap_visits=tap_ids, tree_spec=tree_spec
+                        draft_gpu, cache=cache, tap_visits=tap_ids, tree_spec=cur_tree_spec
                     )
                     ol = ord_logits[0]
                     best_ord = mx.argmax(ol, axis=-1).astype(mx.int32)
@@ -1162,25 +1359,37 @@ def stream_dspark(
                     rows_t = mx.arange(block_size, dtype=mx.int32)
                     max_sc_mx = softcap(ol[rows_t, best_ord].astype(mx.float32), m.lm_head.cap)
                     child_ord = m.lm_head.inv_order[draft_gpu[1:]].astype(mx.int32)
-                    child_sc_mx = softcap(ol[tree_parents_mx, child_ord].astype(mx.float32), m.lm_head.cap)
-                    mx.eval(draft_gpu, ver_preds_mx, max_sc_mx, child_sc_mx, ver_taps)
+                    child_sc_mx = softcap(ol[cur_parents_mx, child_ord].astype(mx.float32), m.lm_head.cap)
+                    eval_t = [draft_gpu, ver_preds_mx, max_sc_mx, child_sc_mx, ver_taps]
+                    if d_par is not None:
+                        eval_t.append(d_par)
+                    mx.eval(*eval_t)
                     draft_block = np.array(draft_gpu, dtype=np.int32).tolist()
                     preds = np.array(ver_preds_mx, dtype=np.int32).tolist()
                     max_sc = np.array(max_sc_mx, dtype=np.float32).tolist()
                     child_sc = np.array(child_sc_mx, dtype=np.float32).tolist()
                 else:
                     ver_preds_mx, cache, ver_taps = m.forward_all_argmax(
-                        draft_gpu, cache=cache, tap_visits=tap_ids, tree_spec=tree_spec
+                        draft_gpu, cache=cache, tap_visits=tap_ids, tree_spec=cur_tree_spec
                     )
                     ver_preds_mx = ver_preds_mx[0]
-                    mx.eval(draft_gpu, ver_preds_mx, ver_taps)
+                    eval_t = [draft_gpu, ver_preds_mx, ver_taps]
+                    if d_par is not None:
+                        eval_t.append(d_par)
+                    mx.eval(*eval_t)
                     draft_block = np.array(draft_gpu, dtype=np.int32).tolist()
                     preds = np.array(ver_preds_mx, dtype=np.int32).tolist()
                     max_sc = None
                     child_sc = None
 
                 accepted_path = [0]
-                children_tbl = tree_spec["children"]
+                if d_par is not None:
+                    par_list = np.array(d_par, dtype=np.int32).tolist()
+                    children_tbl: list[list[int]] = [[] for _ in range(block_size)]
+                    for node_i in range(1, block_size):
+                        children_tbl[par_list[node_i]].append(node_i)
+                else:
+                    children_tbl = tree_spec["children"]
                 cur = 0
                 while True:
                     want = preds[cur]
@@ -1283,7 +1492,7 @@ def stream_dspark(
                 dspark_rounds += 1
                 ewma_accept = 0.7 * ewma_accept + 0.3 * (len(chunk) if cap_idx is not None else len(raw))
                 if adaptive:
-                    if tree_spec is None and fixed_block is None:
+                    if tree_spec is None and dynamic_tree_n is None and fixed_block is None:
                         # Adapt between block 6 (best on medium/high-entropy) and block 8 (best on high-acceptance spans)
                         cur_block = drafter.block_size if ewma_accept >= 3.6 else min(6, drafter.block_size)
                     if dspark_rounds >= 5 and ewma_accept < 1.35:
@@ -1293,7 +1502,7 @@ def stream_dspark(
 
             if cap_idx is not None:
                 k_keep = cap_idx + 1
-                if tree_spec is not None and round_source == "dspark":
+                if (tree_spec is not None or dyn_tree is not None) and round_source == "dspark":
                     sub_ap = accepted_path[:k_keep]
                     cache.commit_tree_verify(sub_ap, block_size)
                     taps_sub = (
@@ -1321,6 +1530,7 @@ def stream_dspark(
                         pending_draft_list,
                         pending_draft_ord,
                         pending_q_probs,
+                        pending_dyn_tree,
                         pending_block_size,
                     ) = _plan_next_draft()
                 _async_eval_drafter_and_pending()
@@ -1343,6 +1553,7 @@ def stream_dspark(
                     pending_draft_list,
                     pending_draft_ord,
                     pending_q_probs,
+                    pending_dyn_tree,
                     pending_block_size,
                 ) = _plan_next_draft()
             _async_eval_drafter_and_pending()
@@ -1357,7 +1568,8 @@ def stream_dspark(
             decode_s = max(t3 - t2, 1e-9)
             decode_toks = max(emitted_total - 1, 0)
             mean_acc = sum(accepted_per_round) / max(len(accepted_per_round), 1)
-            mode_name = f"dspark_tree_{tree}" if tree is not None else ("dspark_adaptive" if adaptive else "dspark")
+            prefix = "dflash2" if is_dflash2 else "dspark"
+            mode_name = f"{prefix}_tree_{tree}" if tree is not None else (f"{prefix}_adaptive" if adaptive else prefix)
             if stochastic:
                 mode_name = f"{mode_name}_sample"
             elif eff_margin > 0.0:

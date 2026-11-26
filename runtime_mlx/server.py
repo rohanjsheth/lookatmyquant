@@ -808,7 +808,12 @@ class Engine:
         else:
             self.prompt_cache = None
         vis_note = f", vision lazy ({self._vision_path.name})" if self._vision_path is not None else ""
-        log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{vis_note}) in "
+        if self.drafter is None:
+            draft_note = "serial"
+        else:
+            dk = getattr(self.drafter, "drafter_kind", "dspark") or "dspark"
+            draft_note = f"with {dk} drafter"
+        log(f"loaded {args.model} ({draft_note}{vis_note}) in "
             f"{time.perf_counter() - t:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB")
 
     @staticmethod
@@ -988,8 +993,10 @@ class Engine:
         t0 = time.perf_counter()
         if self.drafter is not None:
             tree = getattr(self.args, "tree", None)
-            if job["temp"] > 0.0:
-                tree = None
+            if job["temp"] > 0.0 and not (
+                getattr(self.drafter, "drafter_kind", "") == "dflash2" and tree in _STATIC_TREES
+            ):
+                tree = None  # temp > 0 trees need DFlash 2's candidate lattice (lossless recursive rejection sampling)
             gen = stream_dspark(
                 self.m,
                 self.drafter,
@@ -1047,6 +1054,14 @@ class Engine:
 
 
 # --------------------------------------------------------------------------- HTTP
+
+
+try:
+    from .inkling.drafter import TREE_TOPOLOGIES as _TREE_TOPOLOGIES
+
+    _STATIC_TREES = frozenset(_TREE_TOPOLOGIES)
+except Exception:  # CUDA-only installs
+    _STATIC_TREES = frozenset()
 
 
 class BoundedHTTPServer(ThreadingHTTPServer):
@@ -1770,7 +1785,8 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--spec-threshold", type=float, default=None,
                    help="MLX DSpark per-round softmax confidence threshold (0-1, e.g. 0.65) to shrink verify width on uncertain tokens")
     p.add_argument("--tree", default=None,
-                   help="MLX DSpark greedy tree topology (e.g. 2-1, 3-1, 2-2, 3-2, 4-3; bypassed when temp > 0)")
+                   help="MLX draft tree topology (e.g. 2-2, 3-2, 4-3, 4-2-1). Greedy with any drafter; at temp > 0 "
+                        "only with a DFlash 2 drafter (lossless multi-draft sampling), otherwise bypassed")
     p.add_argument("--ngram", action="store_true",
                    help="MLX: enable lossless hybrid N-gram prompt lookup drafting alongside DSpark")
     p.add_argument("--drafter-window", type=int, default=None,
@@ -1823,10 +1839,12 @@ def serve(args: argparse.Namespace) -> int:
             raise SystemExit("--no-thinking requires a CUDA device")
         tree = getattr(args, "tree", None)
         if tree is not None:
+            from .inkling.dflash2 import DYNAMIC_TREE_WIDTHS
             from .inkling.drafter import TREE_TOPOLOGIES
 
-            if tree not in TREE_TOPOLOGIES:
-                raise SystemExit(f"--tree must be one of {tuple(TREE_TOPOLOGIES)}")
+            valid_trees = (*TREE_TOPOLOGIES, *DYNAMIC_TREE_WIDTHS)
+            if tree not in valid_trees:
+                raise SystemExit(f"--tree must be one of {valid_trees}")
         engine_class = Engine
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
         from runtime_cuda.server import Engine as CudaEngine

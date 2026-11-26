@@ -55,7 +55,9 @@ def _model_fingerprint(model: Any, drafter: Any = None) -> str:
     kv_mode = getattr(getattr(model, "cfg", None), "global_kv_mode", "fp16")
     dw = int(getattr(drafter, "global_window", 0) or 0) if drafter is not None else 0
     dw_part = f"|dw={dw}" if dw > 0 else ""
-    h.update(f"|kv={kv_mode}|draft={drafter is not None}{dw_part}".encode())
+    dk = str(getattr(drafter, "drafter_kind", "") or "") if drafter is not None else ""
+    dk_part = f"|dk={dk}|dl={int(getattr(drafter, 'num_layers', 0))}" if dk else ""
+    h.update(f"|kv={kv_mode}|draft={drafter is not None}{dw_part}{dk_part}".encode())
     return h.hexdigest()[:24]
 
 

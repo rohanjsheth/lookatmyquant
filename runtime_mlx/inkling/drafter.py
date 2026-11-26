@@ -604,12 +604,14 @@ def resolve_drafter_files(path: str | Path, fallback_config: str | Path | None =
             if m.get("weights") and (p / m["weights"]).exists():
                 weights = p / m["weights"]
         if weights is None:
-            for cand in ("mtp_4bit.safetensors", "mtp.safetensors"):
+            for cand in ("dflash2_4bit.safetensors", "mtp_4bit.safetensors", "mtp.safetensors", "model.safetensors"):
                 if (p / cand).exists():
                     weights = p / cand
                     break
         if weights is None:
-            raise FileNotFoundError(f"no mtp_4bit.safetensors or mtp.safetensors found in {p}")
+            raise FileNotFoundError(
+                f"no dflash2_4bit.safetensors, mtp_4bit.safetensors, mtp.safetensors, or model.safetensors found in {p}"
+            )
         cfg = p / "config.json"
         if not cfg.exists() and fallback_config is not None:
             cfg = Path(fallback_config)
@@ -617,3 +619,21 @@ def resolve_drafter_files(path: str | Path, fallback_config: str | Path | None =
             raise FileNotFoundError(f"config.json not found in {p}")
         return weights, cfg
     raise FileNotFoundError(f"drafter path does not exist: {p}")
+
+
+def load_drafter(
+    path: str | Path,
+    *,
+    fallback_config: str | Path | None = None,
+    global_window: int | None = None,
+    **kwargs,
+):
+    """Auto-detect and load either `DFlash2DrafterMLX` (`dflash_config`) or `DSparkDrafterMLX` (`mtp_config`)."""
+    w_path, cfg_path = resolve_drafter_files(path, fallback_config=fallback_config)
+    raw_cfg = json.loads(cfg_path.read_text())
+    archs = raw_cfg.get("architectures") or ()
+    if "dflash_config" in raw_cfg or "DFlash2DraftModel" in archs:
+        from .dflash2 import DFlash2DrafterMLX
+
+        return DFlash2DrafterMLX(w_path, cfg_path, global_window=global_window, **kwargs)
+    return DSparkDrafterMLX(w_path, cfg_path, global_window=global_window, **kwargs)

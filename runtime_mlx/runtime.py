@@ -335,14 +335,13 @@ class Runtime:
             return cls(m, tok, model_path=model_path, format_name=fmt)
 
         if fmt == "inkling2-packed":
-            from .inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
+            from .inkling import load_drafter, load_inkling
 
             drafter_path = resolve_path(drafter)
             m, tok = load_inkling(model_path)
-            w_path, cfg_path = resolve_drafter_files(
+            draft = load_drafter(
                 drafter_path, fallback_config=model_path / "config.json"
             )
-            draft = DSparkDrafterMLX(w_path, cfg_path)
             return cls(
                 m,
                 tok,

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import platform
 import statistics
 import sys
@@ -232,6 +233,12 @@ def _decode(tok, ids: list[int]) -> str:
 def builtin_prompts(tok, corpus_ids: list[int]) -> dict[str, dict[str, Any]]:
     edit_src = (REPO_ROOT / "runtime_mlx" / "prompt_cache_disk.py").read_text().splitlines()[:150]
     edit_text = "\n".join(edit_src)
+    edit_old, edit_new = "tensors", "snapshot_tensors"
+    # Guard: the rename target must actually occur in the snippet (an absent target makes the model deliberate
+    # instead of copying, which swings n-gram hit rates and tok/s by run-to-run luck).
+    n_hits = len(re.findall(rf"\b{edit_old}\b", edit_text))
+    if n_hits < 3:
+        raise RuntimeError(f"code_edit prompt invalid: `{edit_old}` occurs {n_hits}x in the snippet")
 
     def ctx_text(n: int) -> str:
         return _decode(tok, corpus_ids[:n])
@@ -246,7 +253,7 @@ def builtin_prompts(tok, corpus_ids: list[int]) -> dict[str, dict[str, Any]]:
             "max_tokens": 512,
         },
         "code_edit": {
-            "messages": [{"role": "user", "content": "Rename the variable `meta` to `entry_meta` everywhere in this code and return the complete updated code with no commentary.\n\n```python\n" + edit_text + "\n```"}],
+            "messages": [{"role": "user", "content": f"Rename the variable `{edit_old}` to `{edit_new}` everywhere in this code and return the complete updated code with no commentary.\n\n```python\n" + edit_text + "\n```"}],
             "max_tokens": 1024,
         },
     }
@@ -787,11 +794,12 @@ def run_e2e(args, outer, inner, tok, drafter, model_mod) -> dict[str, Any]:
     variants = _parse_variants(args.variants) if args.variants else None
 
     def run_once(ids, max_tokens, pc, timer: PhaseTimer | None, draft_len: int | None = None, short_draft_len: int | None = None,
-                 spec_threshold: float | None = None, short_until: int | None = None, drf: int = 0) -> tuple[dict[str, Any], list[int]]:
+                 spec_threshold: float | None = None, short_until: int | None = None, drf: int = 0,
+                 tree: str | None = None) -> tuple[dict[str, Any], list[int]]:
         stats: dict[str, Any] = {}
         out_ids: list[int] = []
         gen = stream_dspark(
-            outer, drafters[drf], ids, max_tokens=max_tokens, eos_ids=eos, adaptive=True,
+            outer, drafters[drf], ids, max_tokens=max_tokens, eos_ids=eos, adaptive=True, tree=tree,
             draft_len=draft_len or args.draft_len, short_draft_len=short_draft_len if short_draft_len is not None else args.short_draft_len,
             short_draft_until=short_until if short_until is not None else args.short_draft_until,
             spec_threshold=spec_threshold if spec_threshold is not None else args.spec_threshold, temp=args.temp, top_p=args.top_p,
@@ -879,7 +887,8 @@ def _parse_variants(spec: str) -> list[dict[str, Any]]:
         v: dict[str, Any] = {}
         for kv in item.split(":"):
             k, val = kv.split("=")
-            v[k.strip()] = int(val)
+            val = val.strip()
+            v[k.strip()] = int(val) if val.lstrip("-").isdigit() else val  # e.g. tree=4-2-1
         out.append(v)
     return out
 
@@ -912,6 +921,7 @@ def _run_variants(name, ids, max_tokens, pc, variants, run_once, tok, args, expe
                 stats, out_ids = run_once(
                     ids, max_tokens, pc[drf] if isinstance(pc, dict) else pc, None, draft_len=v.get("dl"), short_draft_len=v.get("sdl"),
                     spec_threshold=(v["thr"] / 100.0) if "thr" in v else None, short_until=v.get("sdu"), drf=drf,
+                    tree=v.get("tree"),
                 )
             finally:
                 _reset_kernels()
