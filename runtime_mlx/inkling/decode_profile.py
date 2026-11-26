@@ -338,6 +338,7 @@ def _set_kernels(v: dict[str, Any]) -> None:
 
     _set_mma(v.get("mma"))
     fk._RHT_OUT_FAST = bool(v.get("rht", 1))
+    fk._MSG_GATE_FAST = bool(v.get("fuse", 1))  # fused message gates + paired K/V RHT
     fk._MOE_OVERRIDE.pop("legacy", None)
     if v.get("moe", 1) == 0:
         fk._MOE_OVERRIDE["legacy"] = 1
@@ -983,7 +984,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompts", default="chat,code_write,code_edit,agent_30k", help="built-ins: chat, code_write, code_edit, agent_30k, agent_60k, recall_200k")
     ap.add_argument("--prompts-file", default=None, help="extra JSONL prompts: {name, messages|prompt, max_tokens}")
     ap.add_argument("--e2e-reps", type=int, default=3)
-    ap.add_argument("--variants", default=None, help="e2e A/B, interleaved per rep, e.g. mma=0:rht=0:moe=0:dl=4,mma=1:dl=4:sdl=6 (keys mma/rht/moe/dl/sdl, thr = spec threshold x100, sdu = short-draft-until; first = baseline)")
+    ap.add_argument("--variants", default=None, help="e2e A/B, interleaved per rep, e.g. mma=0:rht=0:moe=0:dl=4,mma=1:dl=4:sdl=6 (keys mma/rht/moe/fuse/dl/sdl, thr = spec threshold x100, sdu = short-draft-until; first = baseline)")
     ap.add_argument("--mma", choices=("env", "off", "on", "ab"), default="env", help="micro: SDPA kernel; ab = old and MMA at every point")
     ap.add_argument("--max-tokens", type=int, default=None, help="override every prompt's max_tokens")
     ap.add_argument("--seed", type=int, default=0)

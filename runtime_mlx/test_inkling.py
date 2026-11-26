@@ -706,6 +706,39 @@ def test_tree_rrs_walk_is_exact() -> None:
     assert tv < 2.0 * noise, (tv, noise)
 
 
+def test_fused_msg_gates_and_kv_rht_pair() -> None:
+    """Fused loop message-gate down projection and the K/V paired RHT-1024 match their references."""
+    from runtime_mlx.inkling import fast_kernels as fk
+    from runtime_mlx.inkling import model as M
+
+    rng = np.random.default_rng(91)
+    H, R, O = 2304, 64, 4608
+    for T in (1, 4, 8, 33):
+        h = mx.array(rng.normal(0, 1, (T, H)).astype(np.float32))
+        h3 = mx.array(rng.normal(0, 1, (3, T, H)).astype(np.float32))
+        m3 = mx.array(rng.normal(0, 1, (3, T, H)).astype(np.float32))
+        dh3 = mx.array(rng.normal(0, 0.02, (3, R, H)).astype(np.float32)).astype(mx.bfloat16)
+        dm3 = mx.array(rng.normal(0, 0.02, (3, R, H)).astype(np.float32)).astype(mx.bfloat16)
+        fm3 = mx.array(rng.normal(0, 0.1, (3, O, R)).astype(np.float32)).astype(mx.bfloat16)
+        cases = (
+            (M._msg_3x_shared_h_compiled(h, m3, dh3, dm3, fm3), M._msg_gates_3x(h, m3, dh3, dm3, fm3, shared_h=True)),
+            (M._msg_3x_split_h_compiled(h3, m3, dh3, dm3, fm3), M._msg_gates_3x(h3, m3, dh3, dm3, fm3, shared_h=False)),
+            (M._msg_1x_compiled(h, m3[0], dh3[0], dm3[0], fm3[0]), M._msg_gate_1x(h, m3[0], dh3[0], dm3[0], fm3[0])),
+        )
+        for ref, out in cases:
+            ref = np.array(ref.astype(mx.float32)); out = np.array(out.astype(mx.float32))
+            assert out.shape == ref.shape
+            rel = float(np.max(np.abs(out - ref)) / np.max(np.abs(ref)))
+            assert rel < 2e-2, (T, rel)  # bf16 outputs: a few ulps from summation order
+        yk = mx.array(rng.normal(0, 1, (T, 1024)).astype(np.float32))
+        yv = mx.array(rng.normal(0, 1, (T, 1024)).astype(np.float32))
+        sk = mx.array(np.sign(rng.normal(size=1024)).astype(np.float32))
+        sv = mx.array(np.sign(rng.normal(size=1024)).astype(np.float32))
+        ok, ov = fk.rht_out_1024_pair_fast(yk, sk, yv, sv)
+        np.testing.assert_array_equal(np.array(ok), np.array(fk.rht_out_1024_fast(yk, sk)))
+        np.testing.assert_array_equal(np.array(ov), np.array(fk.rht_out_1024_fast(yv, sv)))
+
+
 def test_rht_out_fast_matches_generic() -> None:
     """The one-launch Kronecker RHT-out kernel matches `rht_apply_out` for every Inkling output width."""
     from runtime_mlx.inkling import fast_kernels as fk
@@ -1097,6 +1130,7 @@ def main() -> None:
     test_mma_sdpa_matches_fused_kernel()
     test_mma_sdpa_tree_matches_fused_kernel()
     test_tree_rrs_walk_is_exact()
+    test_fused_msg_gates_and_kv_rht_pair()
     test_rht_out_fast_matches_generic()
     test_compressed_global_kv_snapshot_isolation()
     test_nvfp4_unified_moe_all_modes()

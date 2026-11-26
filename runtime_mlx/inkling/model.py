@@ -25,6 +25,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from . import fast_kernels as _fk
 from .fast_kernels import (
     FMT_ID,
     DenseStage,
@@ -52,6 +53,8 @@ from .fast_kernels import (
     rht_out_1024_fast,
     rht_out_2304_fast,
     rht_out_fast,
+    msg_gate_down_fast,
+    rht_out_1024_pair_fast,
     short_conv4_res_fused,
     sigmoid_top8_norm_and_plan_fast,
     sigmoid_top8_norm_fast,
@@ -1460,6 +1463,20 @@ def _msg_1x_compiled(h: mx.array, msg: mx.array, dh: mx.array, dm: mx.array, fm:
     return (hn @ dh.T + mn @ dm.T) @ fm.T
 
 
+def _msg_gates_3x(h: mx.array, msgs3: mx.array, dh3: mx.array, dm3: mx.array, fm3: mx.array, *, shared_h: bool) -> mx.array:
+    """q/k/v loop message gates: fused down projection (1 launch) + gate expansion matmul (1 launch)."""
+    if not _fk._MSG_GATE_FAST:
+        f = _msg_3x_shared_h_compiled if shared_h else _msg_3x_split_h_compiled
+        return f(h, msgs3, dh3, dm3, fm3)
+    return mx.matmul(msg_gate_down_fast(h, msgs3, dh3, dm3), fm3.swapaxes(-1, -2))
+
+
+def _msg_gate_1x(h: mx.array, msg: mx.array, dh: mx.array, dm: mx.array, fm: mx.array) -> mx.array:
+    if not _fk._MSG_GATE_FAST:
+        return _msg_1x_compiled(h, msg, dh, dm, fm)
+    return msg_gate_down_fast(h, msg, dh, dm) @ fm.T
+
+
 class PackedDecoderLayer:
     def __init__(
         self,
@@ -1618,7 +1635,7 @@ class PackedDecoderLayer:
                 x_rot5 = rht_in_2304_fast(q_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=False, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8)
             else:
                 h_a = block_attn_res_fused(self.attn_in_q, blocks_cat, n_blocks, h)[0]
-                fg_mg3 = _msg_3x_shared_h_compiled(h_a, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3)
+                fg_mg3 = _msg_gates_3x(h_a, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3, shared_h=True)
                 qkv_in = msg_blend_norm_3x_fused(h_a, messages[:3], fg_mg3, self.in_ln, T, h_shared=True, norm_shared=True)
                 q_in = qkv_in[0]
                 x_rot5 = rht_in_2304_fast(qkv_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=True, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8)
@@ -1628,7 +1645,7 @@ class PackedDecoderLayer:
             else:
                 qkv_h = block_attn_res_fused(self.attn_in_q, blocks_cat, n_blocks, h)
             if messages is not None:
-                fg_mg3 = _msg_3x_split_h_compiled(qkv_h, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3)
+                fg_mg3 = _msg_gates_3x(qkv_h, messages[:3], self.qkv_dh3, self.qkv_dm3, self.qkv_fm3, shared_h=False)
                 qkv_in = msg_blend_norm_3x_fused(qkv_h, messages[:3], fg_mg3, self.qkv_in_ln, T, h_shared=False, norm_shared=False)
                 q_in, k_in, v_in = qkv_in[0], qkv_in[1], qkv_in[2]
             else:
@@ -1677,10 +1694,16 @@ class PackedDecoderLayer:
                 rel_raw = y_qkv[:, 5120:5504]
             if self.qkv_out_rots[0] is not None:
                 q_raw = rht_out_fast(q_raw, self.qkv_out_rots[0])
-            if self.qkv_out_rots[1] is not None:
-                k_raw = rht_out_1024_fast(k_raw, self.qkv_out_rots[1]) if k_raw.shape[-1] == 1024 else rht_out_fast(k_raw, self.qkv_out_rots[1])
-            if self.qkv_out_rots[2] is not None:
-                v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_out_fast(v_raw, self.qkv_out_rots[2])
+            if (
+                self.qkv_out_rots[1] is not None and self.qkv_out_rots[2] is not None
+                and k_raw.shape[-1] == 1024 and v_raw.shape[-1] == 1024 and k_raw.shape == v_raw.shape
+            ):
+                k_raw, v_raw = rht_out_1024_pair_fast(k_raw, self.qkv_out_rots[1], v_raw, self.qkv_out_rots[2])
+            else:
+                if self.qkv_out_rots[1] is not None:
+                    k_raw = rht_out_1024_fast(k_raw, self.qkv_out_rots[1]) if k_raw.shape[-1] == 1024 else rht_out_fast(k_raw, self.qkv_out_rots[1])
+                if self.qkv_out_rots[2] is not None:
+                    v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_out_fast(v_raw, self.qkv_out_rots[2])
             if self.qkv_out_rots[3] is not None:
                 rel_raw = rht_out_fast(rel_raw, self.qkv_out_rots[3])
             q, rel_st = q_rel_clip_fused(
@@ -1733,7 +1756,7 @@ class PackedDecoderLayer:
             h_mlp_f16, x_rot_gu = block_attn_res_norm_rht_fast(self.mlp_in_q, local_blocks, n_local, h_post, self.post_attn_ln, self.moe.gu_signs_in)
         else:
             h_m = block_attn_res_fused(self.mlp_in_q, local_blocks, n_local, h_post)[0]
-            fg_mg = _msg_1x_compiled(h_m, messages[3], self.mlp_dh, self.mlp_dm, self.mlp_fm)
+            fg_mg = _msg_gate_1x(h_m, messages[3], self.mlp_dh, self.mlp_dm, self.mlp_fm)
             h_mlp_f16, x_rot_gu = msg_blend_norm_rht_fast(h_m, messages[3], fg_mg, self.post_attn_ln, self.moe.gu_signs_in)
 
         return self.moe.forward_fast_fused_prerot(h_mlp_f16, x_rot_gu, residual, self.post_mlp_conv_w, cache, cache_slot, T, tree_lag=tree_lag)

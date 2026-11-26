@@ -474,6 +474,184 @@ def _make_rht1024_out_kernel():
     )
 
 
+@lru_cache(maxsize=1)
+def _make_rht1024_out_pair_kernel():
+    """`rht_out_1024_fast` for K and V rows (each with its own signs) in ONE launch: rows t < T are K, the rest V."""
+    src = """
+    const uint tt = threadgroup_position_in_grid.y;
+    const uint T = meta[0];
+    const bool isv = tt >= T;
+    const uint t = isv ? tt - T : tt;
+    const device float* y = isv ? yv : yk;
+    const device float* signs = isv ? sv : sk;
+    device float* out = isv ? ov : ok;
+    const uint simd = simdgroup_index_in_threadgroup; // 0..7
+    const uint lane = thread_index_in_simdgroup;      // 0..31
+    const uint tid = simd * 32u + lane;               // 0..255
+    const device float4* yp4 = (const device float4*)(y + (ulong)t * 1024u);
+    device float* op = out + (ulong)t * 1024u;
+
+    threadgroup float tg[32 * 33];
+    const float4 v4 = yp4[tid];
+    const uint ch0 = tid * 4u;
+    const uint a0 = ch0 >> 5, c0 = ch0 & 31u;
+    tg[a0 * 33u + c0]      = v4.x;
+    tg[a0 * 33u + c0 + 1u] = v4.y;
+    tg[a0 * 33u + c0 + 2u] = v4.z;
+    tg[a0 * 33u + c0 + 3u] = v4.w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool h1 = lane & 1u, h2 = lane & 2u, h4 = lane & 4u, h8 = lane & 8u, h16 = lane & 16u;
+    #pragma unroll
+    for (uint j = 0; j < 4u; j++) {
+        const uint c = simd * 4u + j;
+        float v = tg[lane * 33u + c];
+        float o;
+        o = simd_shuffle_xor(v, 1u);  v = h1  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 2u);  v = h2  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 4u);  v = h4  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 8u);  v = h8  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 16u); v = h16 ? (o - v) : (v + o);
+        tg[lane * 33u + c] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr float INV_S = 1.0f / 32.0f;
+    #pragma unroll
+    for (uint j = 0; j < 4u; j++) {
+        const uint a = simd * 4u + j;
+        float v = tg[a * 33u + lane];
+        float o;
+        o = simd_shuffle_xor(v, 1u);  v = h1  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 2u);  v = h2  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 4u);  v = h4  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 8u);  v = h8  ? (o - v) : (v + o);
+        o = simd_shuffle_xor(v, 16u); v = h16 ? (o - v) : (v + o);
+        const uint ch = a * 32u + lane;
+        op[ch] = v * (signs[ch] * INV_S);
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="ink_rht1024_out_pair_f",
+        input_names=["yk", "sk", "yv", "sv", "meta"],
+        output_names=["ok", "ov"],
+        source=src,
+    )
+
+
+def rht_out_1024_pair_fast(yk: mx.array, sk: mx.array, yv: mx.array, sv: mx.array) -> tuple[mx.array, mx.array]:
+    """`(rht_out_1024_fast(yk, sk), rht_out_1024_fast(yv, sv))` in one launch (same shapes `[T, 1024]`)."""
+    if not _MSG_GATE_FAST:  # shared A/B hook for the small-kernel fusions
+        return rht_out_1024_fast(yk, sk), rht_out_1024_fast(yv, sv)
+    T = int(yk.size) // 1024
+    f = lambda a: a if a.dtype == mx.float32 else a.astype(mx.float32)  # noqa: E731
+    ok, ov = _make_rht1024_out_pair_kernel()(
+        inputs=[f(yk).reshape(-1), f(sk).reshape(-1), f(yv).reshape(-1), f(sv).reshape(-1), _u32(T)],
+        grid=(256, 2 * T, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(T, 1024), (T, 1024)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return ok.reshape(yk.shape), ov.reshape(yv.shape)
+
+
+@lru_cache(maxsize=8)
+def _make_msg_gate_down_kernel(shared_h: bool, H: int = 2304, R: int = 64, RB: int = 8):
+    """One-launch loop message-gate down projection `g = bf16(rms(h) @ dh.T) + bf16(rms(m) @ dm.T)`.
+
+    Matches `_msg_*_compiled`'s rounding points: normalized inputs are rounded to bf16, each rank-R
+    projection is accumulated in f32 and rounded to bf16, and the sum is rounded to bf16. One threadgroup
+    per (gate k, row t, block of RB ranks); 256 threads.
+    """
+    per = (H + 255) // 256
+    src = f"""
+    const uint kt = threadgroup_position_in_grid.y;
+    const uint rbk = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint T = meta[0];
+    const uint k = kt / T, t = kt - k * T;
+    const device float* hp = h + ({"(ulong)t" if shared_h else "((ulong)k * T + t)"}) * {H}u;
+    const device float* mp = msg + ((ulong)k * T + t) * {H}u;
+    float hv[{per}], mv[{per}];
+    float sh = 0.0f, sm = 0.0f;
+    for (uint j = 0u; j < {per}u; j++) {{
+        const uint i = tid + j * 256u;
+        hv[j] = (i < {H}u) ? hp[i] : 0.0f;
+        mv[j] = (i < {H}u) ? mp[i] : 0.0f;
+        sh += hv[j] * hv[j];
+        sm += mv[j] * mv[j];
+    }}
+    threadgroup float red[2][8];
+    sh = simd_sum(sh); sm = simd_sum(sm);
+    if (lane == 0u) {{ red[0][simd] = sh; red[1][simd] = sm; }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tsh = 0.0f, tsm = 0.0f;
+    for (uint s = 0u; s < 8u; s++) {{ tsh += red[0][s]; tsm += red[1][s]; }}
+    const float ih = metal::rsqrt(tsh / {H}.0f + 1e-6f), im = metal::rsqrt(tsm / {H}.0f + 1e-6f);
+    for (uint j = 0u; j < {per}u; j++) {{
+        hv[j] = float(bfloat16_t(hv[j] * ih));
+        mv[j] = float(bfloat16_t(mv[j] * im));
+    }}
+    float a1[{RB}], a2[{RB}];
+    for (uint r = 0u; r < {RB}u; r++) {{
+        const uint rr = rbk * {RB}u + r;
+        const device bfloat16_t* dhr = dh + ((ulong)k * {R}u + rr) * {H}u;
+        const device bfloat16_t* dmr = dm + ((ulong)k * {R}u + rr) * {H}u;
+        float x1 = 0.0f, x2 = 0.0f;
+        for (uint j = 0u; j < {per}u; j++) {{
+            const uint i = tid + j * 256u;
+            if (i < {H}u) {{ x1 += hv[j] * float(dhr[i]); x2 += mv[j] * float(dmr[i]); }}
+        }}
+        a1[r] = simd_sum(x1); a2[r] = simd_sum(x2);
+    }}
+    threadgroup float part[2][{RB}][8];
+    if (lane == 0u) {{
+        for (uint r = 0u; r < {RB}u; r++) {{ part[0][r][simd] = a1[r]; part[1][r][simd] = a2[r]; }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < {RB}u) {{
+        float g1 = 0.0f, g2 = 0.0f;
+        for (uint s = 0u; s < 8u; s++) {{ g1 += part[0][tid][s]; g2 += part[1][tid][s]; }}
+        const float g = float(bfloat16_t(g1)) + float(bfloat16_t(g2));
+        out[((ulong)k * T + t) * {R}u + rbk * {RB}u + tid] = bfloat16_t(g);
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"ink_msg_gate_down_sh{int(shared_h)}_h{H}_r{R}",
+        input_names=["h", "msg", "dh", "dm", "meta"],
+        output_names=["out"],
+        source=src,
+    )
+
+
+_MSG_GATE_FAST = True  # test hook: False routes back to the mx.compile'd reference
+
+
+def msg_gate_down_fast(h: mx.array, msgs: mx.array, dh: mx.array, dm: mx.array) -> mx.array:
+    """`bf16(rms(h) @ dh.T) + bf16(rms(msg) @ dm.T)` per gate in ONE launch.
+
+    `h`: `[T, H]` (shared by all gates) or `[n, T, H]`; `msgs`: `[n, T, H]` (or `[T, H]` for one gate);
+    `dh` / `dm`: `[n, R, H]` (or `[R, H]`) bf16. Returns bf16 `[n, T, R]` (or `[T, R]`).
+    """
+    single = msgs.ndim == 2
+    m3 = msgs[None] if single else msgs
+    dh3 = dh[None] if dh.ndim == 2 else dh
+    dm3 = dm[None] if dm.ndim == 2 else dm
+    n, T, H = (int(x) for x in m3.shape)
+    R = int(dh3.shape[1])
+    shared = h.ndim == 2
+    assert R % 8 == 0
+    out = _make_msg_gate_down_kernel(shared, H, R)(
+        inputs=[h.astype(mx.float32).reshape(-1), m3.astype(mx.float32).reshape(-1), dh3.reshape(-1), dm3.reshape(-1), _u32(T)],
+        grid=(256 * (R // 8), n * T, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n, T, R)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out[0] if single else out
+
+
 def _rht_kron_threads(b: int) -> int:
     return 1024 if b > 16 else 256  # wide dense factor (b=72 for m=2304): more threads per row
 
