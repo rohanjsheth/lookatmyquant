@@ -2786,6 +2786,10 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...]):
     )
 
 
+# Test hook for tuning the decode MoE dispatch (keys: t1_sg, t1_ntg, t1_rps, t1_lpr, g_sg, g_rps, g_ntg, g_lpr, stage_rtr).
+_MOE_OVERRIDE: dict[str, int] = {}
+
+
 class UnifiedMoESide:
     """Packs all 128 experts of one MoE side (`gu` or `dn`) across ALL formats into ONE flat GPU launch."""
 
@@ -2873,6 +2877,7 @@ class UnifiedMoESide:
         self.fids = tuple(sorted(slab_by_fid.keys()))
         ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
         self._stage_rtr = _can_stage_rtr(self.fids, ht_bytes + 1024)
+        self._stage_rtr_ok = self._stage_rtr
         self._lut_args_mpp = _lut_inputs(fast_luts)
         self._lut_args_prefill_v2 = _lut_inputs(fast_luts, staged=True)
         self._lut_args = self._lut_args_prefill_v2 if self._stage_rtr else self._lut_args_mpp
@@ -2904,12 +2909,19 @@ class UnifiedMoESide:
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
+        ov = _MOE_OVERRIDE
+        stage_rtr = self._stage_rtr if "stage_rtr" not in ov else (bool(ov["stage_rtr"]) and self._stage_rtr_ok)
+        lut_args = self._lut_args if "stage_rtr" not in ov else (self._lut_args_prefill_v2 if stage_rtr else self._lut_args_mpp)
         if n_slots <= 8 and not sorted_in and not sorted_out:
-            sg, ntg = (4, 60) if _is_m4() else (8, 160)
-            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "t1", rps=4, sg=sg, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
+            # M4-family (applegpu_g16) tuned on an M4 Pro by replaying a real T=1 forward's 96 MoE calls: 1.11x vs (4, 60, rps 4).
+            sg, ntg, rps_1 = (8, 480, 2) if _is_m4() else (8, 160, 4)
+            sg, ntg, rps_1 = int(ov.get("t1_sg", sg)), int(ov.get("t1_ntg", ntg)), int(ov.get("t1_rps", rps_1))
+            lpr_1 = ov.get("t1_lpr")
+            lpr_1 = int(lpr_1) if (lpr_1 is not None and self.n_cols % (int(lpr_1) * 16) == 0) else None
+            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "t1", rps=rps_1, sg=sg, lpr=lpr_1, n_rg=self.n_rg, stage_rtr=stage_rtr)
             mt = _u32(self.m_rows, n_slots, x_div, ntg)
             return kern(
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args, eids_flat.astype(mx.uint32), mt, *nv_tail],
+                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *lut_args, eids_flat.astype(mx.uint32), mt, *nv_tail],
                 grid=(ntg * sg * 32, 1, 1),
                 threadgroup=(sg * 32, 1, 1),
                 output_shapes=[(n_slots, self.m_rows)],
@@ -2926,15 +2938,20 @@ class UnifiedMoESide:
                     output_dtypes=[mx.uint32],
                 )[0]
             if _is_m4():
+                # Tuned on an M4 Pro (real T=2..8 verify replays): 1.02-1.09x vs lpr 8/16 + ntg 120/160.
                 sg_g, rps_g = 8, 2
-                lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
-                ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
+                lpr_g = 16 if self.n_cols % 256 == 0 else 8
+                ntg_g = 640
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
-            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
+            sg_g, rps_g = int(ov.get("g_sg", sg_g)), int(ov.get("g_rps", rps_g))
+            ntg_g = int(ov.get("g_ntg", ntg_g))
+            lpr_req = int(ov.get("g_lpr", lpr_g))
+            lpr_g = lpr_req if self.n_cols % (lpr_req * 16) == 0 else lpr_g
+            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=stage_rtr)
             mt = _u32(self.m_rows, x_div, ntg_g)
             return kern(
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args, plan, mt, *nv_tail],
+                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *lut_args, plan, mt, *nv_tail],
                 grid=(ntg_g * sg_g * 32, 1, 1),
                 threadgroup=(sg_g * 32, 1, 1),
                 output_shapes=[(n_slots, self.m_rows)],
