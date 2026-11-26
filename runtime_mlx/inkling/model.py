@@ -51,6 +51,7 @@ from .fast_kernels import (
     rht_in_3072_gated_fast,
     rht_out_1024_fast,
     rht_out_2304_fast,
+    rht_out_fast,
     short_conv4_res_fused,
     sigmoid_top8_norm_and_plan_fast,
     sigmoid_top8_norm_fast,
@@ -1599,7 +1600,7 @@ class PackedDecoderLayer:
             )  # [T, 8576]
             o_gate_raw = y_qkv[:, 5504:8576]
         if self.qkv_out_rots[4] is not None:
-            o_gate_raw = rht_apply_out(o_gate_raw, self.qkv_out_rots[4])
+            o_gate_raw = rht_out_fast(o_gate_raw, self.qkv_out_rots[4])
 
         # 3. Fused Q/Rel clip (+log_scale) + K/V conv/norm + unified FP16 KV append
         kp = cache.get_conv_prev(cache_slot, 0, 1024)
@@ -1620,13 +1621,13 @@ class PackedDecoderLayer:
                 v_raw = y_qkv[:, 4096:5120]
                 rel_raw = y_qkv[:, 5120:5504]
             if self.qkv_out_rots[0] is not None:
-                q_raw = rht_apply_out(q_raw, self.qkv_out_rots[0])
+                q_raw = rht_out_fast(q_raw, self.qkv_out_rots[0])
             if self.qkv_out_rots[1] is not None:
-                k_raw = rht_out_1024_fast(k_raw, self.qkv_out_rots[1]) if k_raw.shape[-1] == 1024 else rht_apply_out(k_raw, self.qkv_out_rots[1])
+                k_raw = rht_out_1024_fast(k_raw, self.qkv_out_rots[1]) if k_raw.shape[-1] == 1024 else rht_out_fast(k_raw, self.qkv_out_rots[1])
             if self.qkv_out_rots[2] is not None:
-                v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_apply_out(v_raw, self.qkv_out_rots[2])
+                v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_out_fast(v_raw, self.qkv_out_rots[2])
             if self.qkv_out_rots[3] is not None:
-                rel_raw = rht_apply_out(rel_raw, self.qkv_out_rots[3])
+                rel_raw = rht_out_fast(rel_raw, self.qkv_out_rots[3])
             q, rel_st = q_rel_clip_fused(
                 q_raw, self.q_scale, rel_raw, self.rel_scale,
                 q_pos0, T, self.is_sliding,
@@ -1658,7 +1659,7 @@ class PackedDecoderLayer:
         o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16)
         o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
         if self.o_out_rot is not None:
-            o_out = rht_apply_out(o_out, self.o_out_rot)
+            o_out = rht_out_fast(o_out, self.o_out_rot)
         pa_prev = cache.get_conv_prev(cache_slot, 2, 2304)
         if self.is_block_boundary:
             h_post, new_pa = short_conv4_res_fused(pa_prev, o_out, self.post_attn_conv_w, T, 2304, residual=None, tree_lag=tree_lag)

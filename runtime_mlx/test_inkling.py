@@ -616,6 +616,22 @@ def test_mma_sdpa_matches_fused_kernel() -> None:
         fk._SDPA_SPLIT_OVERRIDE.update(saved)
 
 
+def test_rht_out_fast_matches_generic() -> None:
+    """The one-launch Kronecker RHT-out kernel matches `rht_apply_out` for every Inkling output width."""
+    from runtime_mlx.inkling import fast_kernels as fk
+    from runtime_mlx.inkling.kernels import rht_apply_out
+
+    rng = np.random.default_rng(31)
+    for m in (384, 2304, 3072):
+        signs = mx.array(np.sign(rng.standard_normal(m)).astype(np.float32))
+        for T in (1, 4, 8, 33, 100):
+            y = mx.array(rng.standard_normal((T, m)).astype(np.float32))
+            ref = np.array(rht_apply_out(y, signs))
+            out = np.array(fk.rht_out_fast(y, signs))
+            rel = float(np.max(np.abs(out - ref)) / np.max(np.abs(ref)))
+            assert out.shape == ref.shape and rel < 1e-5, (m, T, rel)
+
+
 def test_compressed_global_kv_snapshot_isolation() -> None:
     """Restoring the same prefix twice gives each continuation independent compressed buffers."""
     from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
@@ -989,6 +1005,7 @@ def main() -> None:
     test_tree_spec_and_kernels()
     test_compressed_global_kv()
     test_mma_sdpa_matches_fused_kernel()
+    test_rht_out_fast_matches_generic()
     test_compressed_global_kv_snapshot_isolation()
     test_nvfp4_unified_moe_all_modes()
     test_row_group_moe_and_f16_signs_in()

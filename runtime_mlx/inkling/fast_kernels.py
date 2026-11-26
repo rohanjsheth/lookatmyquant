@@ -474,6 +474,90 @@ def _make_rht1024_out_kernel():
     )
 
 
+def _rht_kron_threads(b: int) -> int:
+    return 1024 if b > 16 else 256  # wide dense factor (b=72 for m=2304): more threads per row
+
+
+@lru_cache(maxsize=16)
+def _make_rht_out_kron_kernel(m: int, a: int, b: int):
+    """One-launch `y @ R_out` for `m = a * b` with a Sylvester `a`-factor: in-threadgroup FWHT + dense `b x b` factor.
+
+    Matches `kernels.rht_apply_out` (`(A^T @ y.reshape(a, b) @ B) * signs / sqrt(m)`); A is a symmetric
+    Sylvester matrix, so `A^T @ X` is an in-place natural-order fast Walsh-Hadamard transform over `a`.
+    """
+    assert a & (a - 1) == 0 and m == a * b and m <= 4096
+    nt = _rht_kron_threads(b)
+    src = f"""
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    threadgroup float X[{m}u];
+    for (uint i = tid; i < {m}u; i += {nt}u) X[i] = y[(ulong)row * {m}u + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // A^T @ X over the a-axis (element (i, j) lives at i * b + j): log2(a) butterfly stages.
+    for (uint h = 1u; h < {a}u; h <<= 1u) {{
+        for (uint t = tid; t < {m // 2}u; t += {nt}u) {{
+            const uint j = t % {b}u;
+            const uint q = t / {b}u;
+            const uint i0 = (q / h) * (2u * h) + (q % h);
+            const uint p0 = i0 * {b}u + j;
+            const uint p1 = p0 + h * {b}u;
+            const float u = X[p0], v = X[p1];
+            X[p0] = u + v;
+            X[p1] = u - v;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    // (.) @ B over the b-axis, then signs / sqrt(m).
+    for (uint o = tid; o < {m}u; o += {nt}u) {{
+        const uint i = o / {b}u;
+        const uint j = o - i * {b}u;
+        const threadgroup float* xr = X + i * {b}u;
+        float acc = 0.0f;
+        for (uint k = 0u; k < {b}u; k++) acc += xr[k] * Bm[k * {b}u + j];
+        out[(ulong)row * {m}u + o] = acc * sg[o];
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"ink_rht_out_kron_m{m}_a{a}_b{b}",
+        input_names=["y", "Bm", "sg"],
+        output_names=["out"],
+        source=src,
+    )
+
+
+_RHT_OUT_FAST = True  # test hook: False routes everything back to `kernels.rht_apply_out`
+_rht_scaled_signs: dict[int, tuple[mx.array, mx.array]] = {}  # id(signs) -> (signs, signs / sqrt(m)), model-lifetime arrays
+
+
+def rht_out_fast(y: mx.array, signs_out_f32: mx.array) -> mx.array:
+    """`y @ R_out` (same result as `kernels.rht_apply_out`) in ONE launch for 2-D `[T, m]` inputs."""
+    from .kernels import hadamard_factors_mx, rht_apply_out
+
+    m = int(y.shape[-1])
+    if not _RHT_OUT_FAST or m > 4096:
+        return rht_apply_out(y, signs_out_f32)
+    _, At, B, _, inv_s = hadamard_factors_mx(m)
+    a, b = int(At.shape[0]), int(B.shape[0])
+    rows = int(y.size) // m
+    if a & (a - 1) or (b > 16 and rows > 64):  # wide dense factor at prefill sizes: the 2-matmul path is faster
+        return rht_apply_out(y, signs_out_f32)
+    key = id(signs_out_f32)
+    hit = _rht_scaled_signs.get(key)
+    if hit is None or hit[0] is not signs_out_f32:
+        hit = (signs_out_f32, (signs_out_f32.astype(mx.float32) * inv_s).reshape(-1))
+        _rht_scaled_signs[key] = hit
+    orig = y.shape
+    yf = y if y.dtype == mx.float32 else y.astype(mx.float32)
+    out = _make_rht_out_kron_kernel(m, a, b)(
+        inputs=[yf.reshape(-1), B.reshape(-1), hit[1]],
+        grid=(_rht_kron_threads(b), rows, 1),
+        threadgroup=(_rht_kron_threads(b), 1, 1),
+        output_shapes=[(rows, m)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out.reshape(orig)
+
+
 def rht_out_1024_fast(y: mx.array, signs_out: mx.array) -> mx.array:
     """Fast 1-launch inverse RHT-1024 (`y @ R_out`, matching `rht_apply_out(y, signs_out)` for `m=1024`)."""
     orig = y.shape
