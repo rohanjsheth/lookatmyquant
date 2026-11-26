@@ -2630,7 +2630,8 @@ def _make_unified_moe_prefill_v2_kernel(
     """Non-MPP fallback format-homogeneous prefill MoE kernel (`SG=8, RB=2, tile_t=32`, TG SRAM X_tile + LUT)."""
     steps = n // 32
     has_ht = any(f in fids for f in (0, 1, 2))
-    has_rtr = any(f in fids for f in (3, 4, 5))
+    stage_r4 = _MOE_STAGE_RTR4 and 6 in fids  # rtr4 LUT staged in threadgroup memory (shares tg_rtr, same 4096 halves)
+    has_rtr = any(f in fids for f in (3, 4, 5)) or stage_r4
     has_nv = 7 in fids
     H = [
         "#include <metal_simdgroup_matrix>\n",
@@ -2859,7 +2860,7 @@ def _make_unified_moe_prefill_v2_kernel(
     if has_rtr:
         L += [
             "threadgroup half tg_rtr[4096]; const threadgroup half* tv_rtr1 = tg_rtr; const threadgroup half* tv_rtr2 = tg_rtr; const threadgroup half* tv_rtr3 = tg_rtr;",
-            f"if (fid >= 3u && fid <= 5u) {{ const device half* t = (fid == 3u) ? lut_rtr1 : (fid == 4u) ? lut_rtr2 : lut_rtr3; for (uint idx = tid; idx < 4096u; idx += {sg * 32}u) tg_rtr[idx] = t[idx]; }}",
+            f"if (fid >= 3u && fid <= 6u) {{ const device half* t = (fid == 3u) ? lut_rtr1 : (fid == 4u) ? lut_rtr2 : (fid == 5u) ? lut_rtr3 : lut_rtr4; for (uint idx = tid; idx < 4096u; idx += {sg * 32}u) tg_rtr[idx] = t[idx]; }}",
         ]
     else:
         L.append("threadgroup half tg_rtr[1]; const threadgroup half* tv_rtr1 = tg_rtr; const threadgroup half* tv_rtr2 = tg_rtr; const threadgroup half* tv_rtr3 = tg_rtr;")
@@ -2898,12 +2899,17 @@ def _make_unified_moe_prefill_v2_kernel(
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
+    hdr, src = "\n".join(H), "\n".join(L)
+    if stage_r4:
+        hdr = hdr.replace("const device half* lut_rtr4, ", "const threadgroup half* lut_rtr4, ")
+        assert "lut_rtr4, tg_out_slot" in src
+        src = src.replace("lut_rtr4, tg_out_slot", "tg_rtr, tg_out_slot")
     return mx.fast.metal_kernel(
-        name=f"ink_umoe_prefill_v2_n{n}_f{tag}_si{int(sorted_in)}_so{int(sorted_out)}_rb{rb}_s{sg}_rg{n_rg}",
+        name=f"ink_umoe_prefill_v2_n{n}_f{tag}_si{int(sorted_in)}_so{int(sorted_out)}_rb{rb}_s{sg}_rg{n_rg}{'_r4tg' if stage_r4 else ''}",
         input_names=in_names,
         output_names=["y"],
-        header="\n".join(H),
-        source="\n".join(L),
+        header=hdr,
+        source=src,
     )
 
 
@@ -4792,9 +4798,164 @@ def _make_gqa_relpos_sdpa_kernel(tree_mode: bool = False, kv_fp8: bool = False):
     )
 
 
+def _flash_gqa_share_transform(src: str, header: str, kv_fp8: bool, kv_q4: bool = False, pipeline: bool = True) -> tuple[str, str]:
+    """Rewrite the per-head flash prefill kernel into the GQA-shared 12-simdgroup form (see `gqa_share`)."""
+    def rep(a: str, b: str) -> None:
+        nonlocal src
+        assert src.count(a) == 1, ("flash gqa transform anchor", a[:70])
+        src = src.replace(a, b)
+
+    rep("""    const uint h = bh / n_qblocks;
+    const uint qb = bh - h * n_qblocks;
+    const uint q0 = qb * 32u;
+    const uint kvh = h / 3u;
+
+    const uint simd = simdgroup_index_in_threadgroup; // 0..3
+    const uint lane = thread_index_in_simdgroup;      // 0..31
+    const uint tid = simd * 32u + lane;               // 0..127""",
+        """    const uint kvh = bh / n_qblocks;
+    const uint qb = bh - kvh * n_qblocks;
+    const uint q0 = qb * 32u;
+    const uint sg_all = simdgroup_index_in_threadgroup; // 0..11
+    const uint grp = sg_all >> 2u;                       // query head within the KV group
+    const uint simd = sg_all & 3u;                       // 8-row block within the 32-query block
+    const uint h = kvh * 3u + grp;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = sg_all * 32u + lane;                // 0..383""")
+    i = src.index("    #pragma unroll\n    for (uint i = 0; i < 8u; i++) {\n        const uint idx = tid + i * 128u;\n        const uint qt_l")
+    j = src.index("    float4 rs0 = float4(0.0f)")
+    src = src[:i] + """    simdgroup_half8x8 Qm[16];
+    for (uint g = 0u; g < 3u; g++) {
+        for (uint i = 0u; i < 3u; i++) {
+            const uint idx = tid + i * 384u;
+            if (idx < 1024u) {
+                const uint qt_l = idx >> 5, d4 = idx & 31u;
+                half4 qh = half4(0.0h);
+                if (q0 + qt_l < T) {
+                    const float4 qf = *(const device float4*)(q + ((ulong)(q0 + qt_l) * 24u + kvh * 3u + g) * 128u + d4 * 4u);
+                    qh = half4(qf * Q_SCALE);
+                }
+                *(threadgroup half4*)(tg_kv + qt_l * 136u + d4 * 4u) = qh;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (grp == g) {
+            #pragma unroll
+            for (uint d8 = 0; d8 < 16u; d8++) {
+                simdgroup_load(Qm[d8], tg_kv + (simd * 8u) * 136u + d8 * 8u, 136u, ulong2(0, 0), false);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+""" + src[j:]
+    old_loop = """        #pragma unroll
+        for (uint i = 0; i < 16u; i++) {
+            const uint idx = tid + i * 128u;
+            const uint kt_l = idx >> 5, d4 = idx & 31u;
+            const uint kj = k0 + kt_l;
+"""
+    assert src.count(old_loop) == 2, src.count(old_loop)
+    parts = src.split(old_loop)
+    rebuilt = parts[0]
+    for part in parts[1:]:
+        k = part.index("\n        }")  # end of the original loop body
+        rebuilt += ("""        for (uint i = 0; i < 6u; i++) {
+            const uint idx = tid + i * 384u;
+            if (idx < 2048u) {
+            const uint kt_l = idx >> 5, d4 = idx & 31u;
+            const uint kj = k0 + kt_l;
+""" + part[:k] + "\n            }" + part[k:])
+    src = rebuilt
+    rep("""            #pragma unroll
+            for (uint i = 0; i < 3u; i++) {
+                const uint idx = tid + i * 128u;
+                const uint row = idx >> 2, c4 = idx & 3u;""",
+        """            {
+                const uint idx = tid;
+                const uint row = idx >> 2, c4 = idx & 3u;""")
+    if kv_fp8:
+        for nm, ptr in (("hk", "Kp"), ("hv", "Vp")):
+            rep(f"const uchar4 u = *(const device uchar4*)({ptr} + (ulong)kj * 128u + d4 * 4u); {nm} = half4(FP8_E4M3_LUT[u.x], FP8_E4M3_LUT[u.y], FP8_E4M3_LUT[u.z], FP8_E4M3_LUT[u.w]);",
+                f"{nm} = fp8x4_to_half4(*(const device uchar4*)({ptr} + (ulong)kj * 128u + d4 * 4u));")
+        header = header + _FP8X4_DECODE
+    if pipeline:
+        src = _flash_pipeline_transform(src, kv_fp8, kv_q4)
+    return src, header
+
+
+def _flash_pipeline_transform(src: str, kv_fp8: bool, kv_q4: bool) -> str:
+    """Software-pipeline the shared flash kernel's K/V tile loads through registers.
+
+    Global loads for V (tile k0) are issued before Q K^T + softmax and for K (tile k0 + 64) before P V, then
+    written to threadgroup memory after the barriers, so device-memory latency overlaps the matrix math
+    instead of stalling every tile. Same values reach the same threadgroup slots: bit-exact.
+    """
+    if kv_q4:
+        decl = "uchar2 rk[6], rv[6]; half rks[6], rvs[6];"
+        def load(nm, base, j):
+            r, sc, ptr, sp = ("rk", "rks", "Kp", "Ksp") if nm == "k" else ("rv", "rvs", "Vp", "Vsp")
+            return (f"{r}[i] = (idx < 2048u && {j} < k_hi) ? *(const device uchar2*)({ptr} + (ulong){j} * 64u + d4 * 2u) : uchar2(0); "
+                    f"{sc}[i] = (idx < 2048u && {j} < k_hi) ? {sp}[(ulong){j} * 4u + (d4 >> 3)] : half(0.0h);")
+        def dec(nm):
+            r, sc = ("rk", "rks") if nm == "k" else ("rv", "rvs")
+            return (f"half4(half(int({r}[i].x & 0xFu) - 8) * {sc}[i], half(int({r}[i].x >> 4) - 8) * {sc}[i], "
+                    f"half(int({r}[i].y & 0xFu) - 8) * {sc}[i], half(int({r}[i].y >> 4) - 8) * {sc}[i])")
+    elif kv_fp8:
+        decl = "uchar4 rk[6], rv[6];"
+        def load(nm, base, j):
+            r, ptr = ("rk", "Kp") if nm == "k" else ("rv", "Vp")
+            return f"{r}[i] = (idx < 2048u && {j} < k_hi) ? *(const device uchar4*)({ptr} + (ulong){j} * 128u + d4 * 4u) : uchar4(0);"
+        def dec(nm):
+            return f"fp8x4_to_half4({'rk' if nm == 'k' else 'rv'}[i])"
+    else:
+        decl = "half4 rk[6], rv[6];"
+        def load(nm, base, j):
+            r, ptr = ("rk", "Kp") if nm == "k" else ("rv", "Vp")
+            return f"{r}[i] = (idx < 2048u && {j} < k_hi) ? *(const device half4*)({ptr} + (ulong){j} * 128u + d4 * 4u) : half4(0.0h);"
+        def dec(nm):
+            return "rk[i]" if nm == "k" else "rv[i]"
+
+    def fetch(nm, base):
+        return ("        #pragma unroll\n        for (uint i = 0; i < 6u; i++) {\n"
+                "            const uint idx = tid + i * 384u; const uint kt_l = idx >> 5, d4 = idx & 31u;\n"
+                f"            const uint kj_p = {base} + kt_l;\n            {load(nm, base, 'kj_p')}\n        }}\n")
+
+    def store(nm):
+        return ("        #pragma unroll\n        for (uint i = 0; i < 6u; i++) {\n"
+                "            const uint idx = tid + i * 384u;\n"
+                f"            if (idx < 2048u) {{ const uint kt_l = idx >> 5, d4 = idx & 31u; *(threadgroup half4*)(tg_kv + kt_l * 136u + d4 * 4u) = {dec(nm)}; }}\n"
+                "        }\n")
+
+    loop_head = "    for (uint k0 = k_lo; k0 < k_hi; k0 += 64u) {\n"
+    i = src.index(loop_head)
+    j = src.index("\n        const int d_min", i)
+    src = src[:i] + f"    {decl}\n" + fetch("k", "k_lo") + loop_head + store("k") + src[j:]
+    qk_anchor = "        threadgroup_barrier(mem_flags::mem_threadgroup);\n\n        simdgroup_float8x8 S[8];"
+    assert src.count(qk_anchor) == 1
+    src = src.replace(qk_anchor, qk_anchor.replace("        simdgroup_float8x8 S[8];", fetch("v", "k0") + "        simdgroup_float8x8 S[8];"))
+    v_start = src.index("        threadgroup_barrier(mem_flags::mem_threadgroup);\n        for (uint i = 0; i < 6u; i++) {", src.index("l_row += l_tile;"))
+    v_load_start = src.index("        for (uint i = 0; i < 6u; i++) {", v_start)
+    pv_anchor = "        threadgroup_barrier(mem_flags::mem_threadgroup);\n\n        #pragma unroll\n        for (uint kb = 0; kb < 8u; kb++) {\n            #pragma unroll\n            for (uint d8 = 0; d8 < 16u; d8++) {\n                simdgroup_half8x8 Vm;"
+    v_end = src.index(pv_anchor, v_load_start)
+    src = (src[:v_load_start] + store("v") + "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           + fetch("k", "k0 + 64u") + src[v_end + len("        threadgroup_barrier(mem_flags::mem_threadgroup);\n"):])
+    return src
+
+
+_FLASH_PIPELINE = False  # register prefetch: exact but measured no faster on M4 Pro (kept for future tuning)
+_FLASH_GQA_SHARE = True  # GQA-shared prefill attention for attention spans >= _FLASH_GQA_SHARE_MIN_SPAN
+_FLASH_GQA_SHARE_MIN_SPAN = 32768  # M4 Pro: 1.03x at 32k, 1.08x at 64k, slower below ~16k  # test hook: False restores the per-head (128-thread) prefill attention kernel
+
+
 @lru_cache(maxsize=6)
-def _make_gqa_relpos_flash_sdpa_kernel(kv_fp8: bool = False, kv_q4: bool = False):
-    """Tiled `simdgroup_half8x8` FlashAttention-2 (`BQ=32, BK=64, SG=4`, `exp2`, O(1) memory) for prefill."""
+def _make_gqa_relpos_flash_sdpa_kernel(kv_fp8: bool = False, kv_q4: bool = False, gqa_share: bool = False):
+    """Tiled `simdgroup_half8x8` FlashAttention-2 (`BQ=32, BK=64, SG=4`, `exp2`, O(1) memory) for prefill.
+
+    `gqa_share`: one threadgroup (12 simdgroups) serves all 3 query heads of a KV head, so each K/V tile is
+    loaded / decoded once instead of three times (simdgroup `s` takes head `3 * kvh + s / 4`, row block `s % 4`).
+    fp8 K/V is decoded arithmetically (`fp8x4_to_half4`, exact) instead of through the constant LUT.
+    """
     assert not (kv_fp8 and kv_q4)
     header = (
         """
@@ -5029,8 +5190,10 @@ def _make_gqa_relpos_flash_sdpa_kernel(kv_fp8: bool = False, kv_q4: bool = False
         load_k4 = "*(threadgroup half4*)(tg_kv + kt_l * 136u + d4 * 4u) = (kj < k_hi) ? *(const device half4*)(Kp + (ulong)kj * 128u + d4 * 4u) : half4(0.0h);"
         load_v4 = "*(threadgroup half4*)(tg_kv + kt_l * 136u + d4 * 4u) = (kj < k_hi) ? *(const device half4*)(Vp + (ulong)kj * 128u + d4 * 4u) : half4(0.0h);"
     src = src.replace("__KV_T__", kv_t).replace("__LOAD_K4__", load_k4).replace("__LOAD_V4__", load_v4)
+    if gqa_share:
+        src, header = _flash_gqa_share_transform(src, header, kv_fp8, kv_q4, pipeline=_FLASH_PIPELINE)
     return mx.fast.metal_kernel(
-        name=f"ink_gqa_relpos_flash_sdpa_bk64_fp8{int(kv_fp8)}_q4{int(kv_q4)}",
+        name=f"ink_gqa_relpos_flash_sdpa_bk64_fp8{int(kv_fp8)}_q4{int(kv_q4)}_gs{int(gqa_share)}_pl{int(gqa_share and _FLASH_PIPELINE)}",
         input_names=in_names,
         output_names=["out"],
         header=header,
@@ -5863,10 +6026,11 @@ def gqa_relpos_sinks_sdpa_fast(
         if kv_q4:
             ins.append(kv_q4_scales.reshape(-1))
         ins.extend([rel_st.reshape(-1), rel_proj_t_f16.reshape(-1), sinks.reshape(-1), _u32(T, kv_len, kv_start, q_pos0, kv_cap, int(is_sliding), nqb)])
-        out = _make_gqa_relpos_flash_sdpa_kernel(kv_fp8=(kv_fp8 and not kv_q4), kv_q4=kv_q4)(
+        share = _FLASH_GQA_SHARE and (min(kv_len, 1024 + T) if is_sliding else kv_len) >= _FLASH_GQA_SHARE_MIN_SPAN
+        out = _make_gqa_relpos_flash_sdpa_kernel(kv_fp8=(kv_fp8 and not kv_q4), kv_q4=kv_q4, gqa_share=share)(
             inputs=ins,
-            grid=(128, 24 * nqb, 1),
-            threadgroup=(128, 1, 1),
+            grid=(384, 8 * nqb, 1) if share else (128, 24 * nqb, 1),
+            threadgroup=(384, 1, 1) if share else (128, 1, 1),
             output_shapes=[(T, 3072)],
             output_dtypes=[mx.float32],
         )[0]

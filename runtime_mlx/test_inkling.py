@@ -739,6 +739,44 @@ def test_fused_msg_gates_and_kv_rht_pair() -> None:
         np.testing.assert_array_equal(np.array(ov), np.array(fk.rht_out_1024_fast(yv, sv)))
 
 
+def test_flash_prefill_gqa_shared_matches_per_head() -> None:
+    """GQA-shared (and register-pipelined) prefill flash attention is bit-identical to the per-head kernel."""
+    from runtime_mlx.inkling import fast_kernels as fk
+
+    rng = np.random.default_rng(55)
+    rp = mx.array(rng.normal(0, 0.3, (1024, 16)).astype(np.float16))
+    sw = mx.array(rng.normal(0, 0.02, (24, 2304)).astype(np.float16))
+    saved = (fk._FLASH_GQA_SHARE, fk._FLASH_PIPELINE, fk._FLASH_GQA_SHARE_MIN_SPAN)
+    try:
+        for mode in ("fp16", "fp8", "q4"):
+            for q_pos0, hist, kv_start, sliding in ((0, 0, 0, False), (3000, 3000, 0, False), (5000, 1100, 3900, True)):
+                for T in (32, 33, 100):
+                    kv_len = hist + T
+                    cap = ((kv_len + 255) // 256) * 256
+                    kv16 = mx.array(rng.normal(0, 0.09, (2, 8, cap, 128)).astype(np.float16))
+                    sc = None
+                    if sliding or mode == "fp16":
+                        kv, fp8 = kv16, False
+                    elif mode == "fp8":
+                        kv, fp8 = fk.fp8_e4m3_quantize_f16_to_u8(kv16), True
+                    else:
+                        (kv, sc), fp8 = fk.kv_h128_q4_quantize(kv16), False
+                    q = mx.array(rng.normal(0, 2, (T, 24, 128)).astype(np.float32))
+                    rel = mx.array(rng.normal(0, 0.5, (T, 24, 16)).astype(np.float32))
+                    qin = mx.array(rng.normal(0, 1, (T, 2304)).astype(np.float32))
+                    args = (q, kv, rel, rp, qin, sw, T, kv_len, kv_start, q_pos0, cap, sliding)
+                    outs = []
+                    for share, pipe in ((False, False), (True, False), (True, True)):
+                        fk._FLASH_GQA_SHARE, fk._FLASH_PIPELINE, fk._FLASH_GQA_SHARE_MIN_SPAN = share, pipe, 0
+                        fk._make_gqa_relpos_flash_sdpa_kernel.cache_clear()
+                        outs.append(np.array(fk.gqa_relpos_sinks_sdpa_fast(*args, kv_fp8=fp8, kv_q4_scales=sc)))
+                    for o in outs[1:]:
+                        np.testing.assert_array_equal(o, outs[0])
+    finally:
+        fk._FLASH_GQA_SHARE, fk._FLASH_PIPELINE, fk._FLASH_GQA_SHARE_MIN_SPAN = saved
+        fk._make_gqa_relpos_flash_sdpa_kernel.cache_clear()
+
+
 def test_rht_out_fast_matches_generic() -> None:
     """The one-launch Kronecker RHT-out kernel matches `rht_apply_out` for every Inkling output width."""
     from runtime_mlx.inkling import fast_kernels as fk
@@ -1131,6 +1169,7 @@ def main() -> None:
     test_mma_sdpa_tree_matches_fused_kernel()
     test_tree_rrs_walk_is_exact()
     test_fused_msg_gates_and_kv_rht_pair()
+    test_flash_prefill_gqa_shared_matches_per_head()
     test_rht_out_fast_matches_generic()
     test_compressed_global_kv_snapshot_isolation()
     test_nvfp4_unified_moe_all_modes()
