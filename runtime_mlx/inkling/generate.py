@@ -828,6 +828,8 @@ def stream_dspark(
     eos_ids: set[int] | Sequence[int] = (200006,),
     adaptive: bool = True,
     draft_len: int | None = None,
+    short_draft_len: int | None = 6,
+    short_draft_until: int = 16384,
     spec_threshold: float | None = None,
     tree: str | None = None,
     temp: float = 0.0,
@@ -865,6 +867,17 @@ def stream_dspark(
     tap_ids = drafter.target_layer_ids  # (5, 23, 41, 48)
     fixed_block = None if draft_len is None else max(2, min(int(draft_len), drafter.block_size))
     cur_block = fixed_block if fixed_block is not None else min(6, drafter.block_size)
+    # Context-dependent draft length: with a fixed `draft_len`, contexts below `short_draft_until` tokens draft
+    # `short_draft_len` instead (wide verifies are cheap and acceptance is higher there; measured +9-18% on short
+    # code prompts, while >=30k agent contexts are fastest at 4). Adaptive mode (no `draft_len`) already moves
+    # between 6 and 8 and is left alone; `short_draft_len` of None/0 disables this.
+    short_block = (
+        max(2, min(int(short_draft_len), drafter.block_size))
+        if (short_draft_len and fixed_block is not None and tree is None)
+        else None
+    )
+    short_until = int(short_draft_until)
+    short_rounds = 0
     ngram_cap = max(2, min(int(ngram_max_draft), 8))
     tree_spec = make_tree_spec(TREE_TOPOLOGIES[tree]) if tree is not None else None
     tree_parents_mx = mx.array(np.array(TREE_TOPOLOGIES[tree][1:], dtype=np.int32)) if tree is not None else None
@@ -972,7 +985,11 @@ def stream_dspark(
         pending_block_size: int = cur_block
 
         def _plan_next_draft() -> tuple[str, mx.array | None, list[int] | None, mx.array | None, mx.array | None, int]:
+            nonlocal short_rounds
             in_cooldown = adaptive and serial_cooldown > 0
+            blk = cur_block
+            if short_block is not None and cache.seq_len < short_until:
+                blk = short_block
             if ngram_idx is not None:
                 # Require high-precision suffix match + continuation so boilerplate never preempts DSpark.
                 mn = max(3, min(5, int(ngram_min_match)))
@@ -983,16 +1000,18 @@ def stream_dspark(
                     return "ngram", ng_mx, ng_list, ng_ord, None, len(ng_list)
             if in_cooldown:
                 return "serial", None, None, None, None, 1
+            if short_block is not None and blk == short_block != cur_block and tree is None:
+                short_rounds += 1
             if stochastic:
                 d_ids, d_ord, q_p = drafter.propose_sample_gpu(
-                    anchor, m.embed, draft_head_sampler, draft_len=cur_block
+                    anchor, m.embed, draft_head_sampler, draft_len=blk
                 )
-                return "dspark", d_ids, None, d_ord, q_p, cur_block
+                return "dspark", d_ids, None, d_ord, q_p, blk
             if tree_spec is not None:
                 d_ids = drafter.propose_tree8_gpu(anchor, m.embed, draft_head_topk, topology=tree)
                 return "dspark", d_ids, None, None, None, tree_spec["T"]
-            d_ids = drafter.propose_gpu(anchor, m.embed, draft_head, draft_len=cur_block)
-            return "dspark", d_ids, None, None, None, cur_block
+            d_ids = drafter.propose_gpu(anchor, m.embed, draft_head, draft_len=blk)
+            return "dspark", d_ids, None, None, None, blk
 
         def _async_eval_drafter_and_pending() -> None:
             eval_list: list[mx.array] = [drafter.f_rnn]
@@ -1358,6 +1377,7 @@ def stream_dspark(
                     "tokens_per_check": round(mean_acc, 2),
                     "branch_hits": branch_hits,
                     "ngram_rounds": ngram_rounds,
+                    "short_draft_rounds": short_rounds,
                     "ngram_accepted": ngram_accepted,
                     "ngram_first_rejects": ngram_first_rejects,
                     "median_round_ms": round(statistics.median(round_ms), 2) if round_ms else 0.0,

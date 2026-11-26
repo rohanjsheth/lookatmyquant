@@ -574,6 +574,48 @@ def test_compressed_global_kv() -> None:
         assert buf.dtype == mx.float16 and not fp8 and scales is None
 
 
+def test_mma_sdpa_matches_fused_kernel() -> None:
+    """The simdgroup-MMA GQA SDPA (2 <= T <= 8) matches the scalar fused kernel for every KV mode and layout."""
+    from runtime_mlx.inkling import fast_kernels as fk
+
+    rng = np.random.default_rng(4242)
+    rp = mx.array(rng.normal(0, 0.3, (1024, 16)).astype(np.float16))
+    sw = mx.array(rng.normal(0, 0.02, (24, 2304)).astype(np.float16))
+    saved = dict(fk._SDPA_SPLIT_OVERRIDE)
+    try:
+        for mode in ("fp16", "fp8", "q4"):
+            # (q_pos0, kv_len, kv_start, sliding): short global, multi-split global, window-compacted sliding slot
+            for q_pos0, kv_len_hist, kv_start, sliding in ((40, 40, 0, False), (3000, 3000, 0, False), (5000, 1064, 3936, True)):
+                for T in (2, 3, 4, 5, 6, 7, 8):
+                    kv_len = kv_len_hist + T
+                    cap = ((kv_len + 255) // 256) * 256
+                    kv16 = mx.array(rng.normal(0, 0.09, (2, 8, cap, 128)).astype(np.float16))
+                    sc = None
+                    if sliding or mode == "fp16":
+                        kv, fp8 = kv16, False
+                    elif mode == "fp8":
+                        kv, fp8 = fk.fp8_e4m3_quantize_f16_to_u8(kv16), True
+                    else:
+                        (kv, sc), fp8 = fk.kv_h128_q4_quantize(kv16), False
+                    q = mx.array(rng.normal(0, 2.0, (T, 3072)).astype(np.float32))
+                    rel = mx.array(rng.normal(0, 0.5, (T, 384)).astype(np.float32))
+                    qin = mx.array(rng.normal(0, 1.0, (T, 2304)).astype(np.float32))
+                    args = (q, kv, rel, rp, qin, sw, T, kv_len, kv_start, q_pos0, cap, sliding)
+                    fk._SDPA_SPLIT_OVERRIDE.clear()
+                    fk._SDPA_SPLIT_OVERRIDE["mma"] = 0
+                    ref = np.array(fk.gqa_relpos_sinks_sdpa_fast(*args, kv_fp8=fp8, kv_q4_scales=sc))
+                    for keys, spr in ((64, 2), (256, 2), (64, 4), (256, 4)):  # several splits, incl. empty ones
+                        fk._SDPA_SPLIT_OVERRIDE.clear()
+                        fk._SDPA_SPLIT_OVERRIDE.update({"mma": 1, "mma_keys": keys, "mma_spr": spr})
+                        out = np.array(fk.gqa_relpos_sinks_sdpa_fast(*args, kv_fp8=fp8, kv_q4_scales=sc))
+                        assert np.all(np.isfinite(out)), (mode, q_pos0, sliding, T, keys, spr)
+                        rel_err = float(np.max(np.abs(out - ref)) / np.max(np.abs(ref)))
+                        assert rel_err < 2e-3, (mode, q_pos0, sliding, T, keys, spr, rel_err)
+    finally:
+        fk._SDPA_SPLIT_OVERRIDE.clear()
+        fk._SDPA_SPLIT_OVERRIDE.update(saved)
+
+
 def test_compressed_global_kv_snapshot_isolation() -> None:
     """Restoring the same prefix twice gives each continuation independent compressed buffers."""
     from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
@@ -946,6 +988,7 @@ def main() -> None:
     test_moe_grouped_large_expert_count_parity()
     test_tree_spec_and_kernels()
     test_compressed_global_kv()
+    test_mma_sdpa_matches_fused_kernel()
     test_compressed_global_kv_snapshot_isolation()
     test_nvfp4_unified_moe_all_modes()
     test_row_group_moe_and_f16_signs_in()

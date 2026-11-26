@@ -5136,6 +5136,271 @@ def _make_gqa_fused_sdpa_kernel(tree_mode: bool = False, kv_mode: str = "fp16", 
     )
 
 
+def _gqa_kv_tile_loader(kv_mode: str) -> tuple[str, int, str, str]:
+    """`(kv_type, row_stride, scale_decls, header)` for the MMA GQA SDPA kernel's K/V pointers."""
+    kv_t = "uchar" if kv_mode in ("fp8", "q4") else "half"
+    stride = 64 if kv_mode == "q4" else 128
+    sc_decls = (
+        "const device half* Ksp = KV_sc + (ulong)kvh * kv_cap * 4u;\n"
+        "    const device half* Vsp = KV_sc + (ulong)(8u + kvh) * kv_cap * 4u;"
+        if kv_mode == "q4"
+        else ""
+    )
+    header = "#define LOG2E 1.4426950408889634f\n"
+    if kv_mode == "fp8":
+        header += _FP8_E4M3_HEADER
+    elif kv_mode == "q4":
+        header += _H128_HEADER
+    return kv_t, stride, sc_decls, header
+
+
+def _gqa_kv_stage_row(kv_mode: str, j_expr: str) -> str:
+    """Metal statements staging KV row `j_expr` as half into padded tile row `r` (`tg_k/tg_v[r * 34 + lane]`)."""
+    if kv_mode == "q4":
+        return (
+            f"const uchar2 kp2 = *((const device uchar2*)(Kp + (ulong)({j_expr}) * 64u) + lane); "
+            f"const half ksc = Ksp[(ulong)({j_expr}) * 4u + (lane >> 3)]; "
+            f"const uchar2 vp2 = *((const device uchar2*)(Vp + (ulong)({j_expr}) * 64u) + lane); "
+            f"const half vsc = Vsp[(ulong)({j_expr}) * 4u + (lane >> 3)]; "
+            "tg_k[r * 34u + lane] = half4(half(int(kp2.x & 0xFu) - 8), half(int(kp2.x >> 4) - 8), half(int(kp2.y & 0xFu) - 8), half(int(kp2.y >> 4) - 8)) * ksc; "
+            "tg_v[r * 34u + lane] = half4(half(int(vp2.x & 0xFu) - 8), half(int(vp2.x >> 4) - 8), half(int(vp2.y & 0xFu) - 8), half(int(vp2.y >> 4) - 8)) * vsc;"
+        )
+    if kv_mode == "fp8":
+        return (
+            f"tg_k[r * 34u + lane] = fp8x4_to_half4(*((const device uchar4*)(Kp + (ulong)({j_expr}) * 128u) + lane)); "
+            f"tg_v[r * 34u + lane] = fp8x4_to_half4(*((const device uchar4*)(Vp + (ulong)({j_expr}) * 128u) + lane));"
+        )
+    return (
+        f"tg_k[r * 34u + lane] = *((const device half4*)(Kp + (ulong)({j_expr}) * 128u) + lane); "
+        f"tg_v[r * 34u + lane] = *((const device half4*)(Vp + (ulong)({j_expr}) * 128u) + lane);"
+    )
+
+
+_FP8X4_DECODE = """
+// Exact E4M3 -> fp16 for codes <= 0x7E (the quantizer saturates there): move sign/exponent/mantissa into
+// fp16 position, then rescale the exponent bias (7 -> 15) with one multiply; subnormals map exactly too.
+inline half4 fp8x4_to_half4(uchar4 u) {
+    const ushort4 w = ushort4(u);
+    return as_type<half4>(ushort4(((w & ushort4(0x80)) << 8) | ((w & ushort4(0x7F)) << 7))) * half(256.0h);
+}
+"""
+
+
+@lru_cache(maxsize=48)
+def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4):
+    """Split-K GQA Flash-Decoding for `2 <= T <= 8` on simdgroup 8x8 MMA (non-tree, causal; sliding or global).
+
+    One threadgroup per (KV head, split) with `spr * rp / 8` simdgroups. The `R = 3T` query rows sharing a
+    KV head (3 GQA heads x T tokens, zero-padded to `rp` in {8, 16, 24}) form `rp / 8` row blocks, each
+    served by `spr` (2 or 4) simdgroups `q = s % spr` that keep their share of the block's Q fragments in
+    registers. Each 16-key tile: S = Q K^T (simdgroup takes keys 8(q&1).. and, for spr=4, half of the
+    head dim, with the two partial S summed in the softmax), relpos bias + causal mask + online softmax
+    (two rows per pass, one lane per key), then O = diag(alpha) O + P V (simdgroup takes 128/spr output
+    columns). Threadgroup use is ~10-12 KB, so several threadgroups share a core
+    (occupancy, not math, bounds this kernel), and row strides are padded so fragment loads are
+    conflict-free. Output matches `_make_gqa_fused_sdpa_kernel(..., split_k=True)` (`part_m`, `part_l`,
+    unnormalized `part_o`), so the same split-K reduce applies sinks and the q4 H128 inverse.
+    """
+    assert kv_mode in ("fp16", "fp8", "q4") and rp in (8, 16, 24)
+    kv_t, kv_stride, sc_decls, header = _gqa_kv_tile_loader(kv_mode)
+    header = header + _FP8X4_DECODE
+    assert spr in (2, 4)
+    n_simd = (rp // 8) * spr
+    kd_n = 16 if spr == 2 else 8          # head-dim fragments per simdgroup in Q K^T
+    rows_ps = 8 // spr                     # softmax rows per simdgroup (2 per pass)
+    cols_ps = 128 // spr                   # output columns per simdgroup in P V
+    q_rot = "qv = h128_vec(qv, lane);" if kv_mode == "q4" else ""
+    in_names = ["q", "KV"] + (["KV_sc"] if kv_mode == "q4" else []) + ["rel_st", "rel_proj_t", "meta"]
+    n_load = (16 + n_simd - 1) // n_simd
+    load_rows = "\n        ".join(
+        f"{{ const uint r = simd + {p * n_simd}u; if (r < 16u) {{ if (r < r_hi) {{ {_gqa_kv_stage_row(kv_mode, 'tile0 + r')} }} "
+        "else { tg_k[r * 34u + lane] = half4(0.0h); tg_v[r * 34u + lane] = half4(0.0h); } } }"
+        for p in range(n_load)
+    )
+    src = f"""
+    const uint kvh_sp = threadgroup_position_in_grid.y;
+    const uint n_splits = meta[6];
+    const uint kvh = kvh_sp / n_splits;
+    const uint split_id = kvh_sp - kvh * n_splits;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint rb = simd / {spr}u;
+    const uint qq = simd % {spr}u;
+    const uint kb = qq & 1u;               // key block of the 16-key tile
+    const uint kh = qq >> 1u;              // head-dim half (spr=4 only)
+
+    const uint T = meta[0];
+    const uint kv_len = meta[1];
+    const uint kv_start = meta[2];
+    const uint q_pos0 = meta[3];
+    const uint kv_cap = meta[4];
+    const uint is_sliding = meta[5];
+    const uint R = T * 3u;
+
+    const int min_pos_all = is_sliding ? ((int)q_pos0 - 1023) : 0;
+    const uint tg_lo = (min_pos_all > (int)kv_start) ? (uint)(min_pos_all - (int)kv_start) : 0u;
+    const uint tg_hi = min(kv_len, (q_pos0 + T - 1u >= kv_start) ? (q_pos0 + T - kv_start) : 0u);
+    const uint tg_span = (tg_hi > tg_lo) ? (tg_hi - tg_lo) : 0u;
+    const uint chunk = (((tg_span + n_splits - 1u) / n_splits) + 15u) & ~15u;
+    const uint sbeg = min(tg_hi, tg_lo + split_id * chunk);
+    const uint send = min(tg_hi, sbeg + chunk);
+
+    const device {kv_t}* Kp = KV + (ulong)kvh * kv_cap * {kv_stride}u;
+    const device {kv_t}* Vp = KV + (ulong)(8u + kvh) * kv_cap * {kv_stride}u;
+    {sc_decls}
+
+    // 16-key K/V tiles, rows padded to 136 halves (34 half4) -> conflict-free 8x8 fragment loads.
+    threadgroup half4 tg_kv[2u * 16u * 34u];
+    threadgroup half4* tg_k = tg_kv;
+    threadgroup half4* tg_v = tg_kv + 16u * 34u;
+    threadgroup float S_s[{rp}u * 20u];
+    {"threadgroup float S2_s[" + str(rp) + "u * 20u];" if spr == 4 else ""}
+    threadgroup half P_s[{rp}u * 24u];
+    threadgroup float RS_s[{rp}u * 16u];
+    threadgroup float A_s[{rp}u], M_s[{rp}u], L_s[{rp}u];
+
+    // Stage Q (log2-domain scaled) through the K/V area, then keep this row block's fragments in registers.
+    threadgroup half* Q_s = (threadgroup half*)tg_kv;
+    for (uint r = simd; r < {rp}u; r += {n_simd}u) {{
+        float4 qv = float4(0.0f);
+        float rsv = 0.0f;
+        if (r < R) {{
+            const uint t = r / 3u;
+            const uint h = kvh * 3u + (r - t * 3u);
+            qv = *((const device float4*)(q + ((ulong)t * 24u + h) * 128u) + lane) * (LOG2E / 11.313708498984761f);
+            {q_rot}
+            if (lane < 16u) rsv = rel_st[((ulong)t * 24u + h) * 16u + lane] * LOG2E;
+        }}
+        ((threadgroup half4*)Q_s)[r * 34u + lane] = half4(qv);
+        if (lane < 16u) RS_s[r * 16u + lane] = rsv;
+        if (lane == 0u) {{ M_s[r] = -1e30f; L_s[r] = 0.0f; }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 q_frag[{kd_n}];
+    for (uint kd = 0u; kd < {kd_n}u; kd++)
+        simdgroup_load(q_frag[kd], Q_s + rb * 8u * 136u + (kh * {kd_n}u + kd) * 8u, 136);
+    simdgroup_float8x8 o_acc[{cols_ps // 8}];
+    for (uint c = 0u; c < {cols_ps // 8}u; c++)
+        o_acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint frag_row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
+    const uint frag_col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tile0 = sbeg; tile0 < send; tile0 += 16u) {{
+        const uint r_hi = min(16u, send - tile0);
+        {load_rows}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {{  // S block (rows rb*8.., keys 8*kb..) = Q K^T over this simdgroup's head-dim share
+            const threadgroup half* Kh = (const threadgroup half*)tg_k + kb * 8u * 136u + kh * {kd_n * 8}u;
+            simdgroup_float8x8 sacc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint kd = 0u; kd < {kd_n}u; kd++) {{
+                simdgroup_half8x8 b;
+                simdgroup_load(b, Kh + kd * 8u, 136, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(sacc, q_frag[kd], b, sacc);
+            }}
+            simdgroup_store(sacc, {"(kh == 0u ? S_s : S2_s)" if spr == 4 else "S_s"} + rb * 8u * 20u + kb * 8u, 20);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Online softmax over this tile: 2 rows per pass (lane halves), lane&15 = key.
+        {{
+            const uint key = lane & 15u;
+            const uint j = tile0 + key;
+            #pragma unroll
+            for (uint it = 0u; it < {rows_ps // 2}u; it++) {{
+                const uint r = rb * 8u + qq * {rows_ps}u + it * 2u + (lane >> 4u);
+                const uint q_pos_k = q_pos0 + r / 3u;
+                const int min_pos_k = is_sliding ? ((int)q_pos_k - 1023) : 0;
+                const uint jlo = (min_pos_k > (int)kv_start) ? (uint)(min_pos_k - (int)kv_start) : 0u;
+                const uint jhi = (r < R) ? min(kv_len, (q_pos_k >= kv_start) ? (q_pos_k - kv_start + 1u) : 0u) : 0u;
+                const bool valid = (key < r_hi) && (j >= jlo) && (j < jhi);
+                float s = -1e30f;
+                if (valid) {{
+                    s = S_s[r * 20u + key]{" + S2_s[r * 20u + key]" if spr == 4 else ""};
+                    const uint dist = q_pos_k - (kv_start + j);
+                    if (dist < 1024u) {{
+                        const device half4* rp4 = (const device half4*)(rel_proj_t + (ulong)dist * 16u);
+                        const threadgroup float4* rs4 = (const threadgroup float4*)(RS_s + r * 16u);
+                        s += dot(rs4[0], float4(rp4[0])) + dot(rs4[1], float4(rp4[1])) + dot(rs4[2], float4(rp4[2])) + dot(rs4[3], float4(rp4[3]));
+                    }}
+                }}
+                float tmax = s;
+                tmax = max(tmax, simd_shuffle_xor(tmax, 8u));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 4u));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 2u));
+                tmax = max(tmax, simd_shuffle_xor(tmax, 1u));
+                const float m_old = M_s[r];
+                const float m_new = max(m_old, tmax);
+                const float alpha = exp2(m_old - m_new);
+                const float pw = valid ? exp2(s - m_new) : 0.0f;
+                float psum = pw;
+                psum += simd_shuffle_xor(psum, 8u);
+                psum += simd_shuffle_xor(psum, 4u);
+                psum += simd_shuffle_xor(psum, 2u);
+                psum += simd_shuffle_xor(psum, 1u);
+                P_s[r * 24u + key] = half(pw);
+                if (key == 0u) {{ A_s[r] = alpha; M_s[r] = m_new; L_s[r] = L_s[r] * alpha + psum; }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {{  // O (rows rb*8.., this simdgroup's output columns) = diag(alpha) O + P V
+            const float al = A_s[rb * 8u + frag_row];
+            #pragma unroll
+            for (uint c = 0u; c < {cols_ps // 8}u; c++) {{
+                o_acc[c].thread_elements()[0] *= al;
+                o_acc[c].thread_elements()[1] *= al;
+            }}
+            const threadgroup half* Vh = (const threadgroup half*)tg_v + qq * {cols_ps}u;
+            #pragma unroll
+            for (uint kk = 0u; kk < 2u; kk++) {{
+                simdgroup_half8x8 pa;
+                simdgroup_load(pa, P_s + rb * 8u * 24u + kk * 8u, 24);
+                #pragma unroll
+                for (uint c = 0u; c < {cols_ps // 8}u; c++) {{
+                    simdgroup_half8x8 vb;
+                    simdgroup_load(vb, Vh + kk * 8u * 136u + c * 8u, 136);
+                    simdgroup_multiply_accumulate(o_acc[c], pa, vb, o_acc[c]);
+                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    // Partials: m / l from the row owners, O straight from the fragments (row frag_row, cols frag_col..+1).
+    if ((lane & 15u) == 0u) {{
+        for (uint it = 0u; it < {rows_ps // 2}u; it++) {{
+            const uint r = rb * 8u + qq * {rows_ps}u + it * 2u + (lane >> 4u);
+            if (r < R) {{
+                const uint t = r / 3u;
+                const ulong idx_h = ((ulong)split_id * T + t) * 24u + kvh * 3u + (r - t * 3u);
+                part_m[idx_h] = M_s[r];
+                part_l[idx_h] = L_s[r];
+            }}
+        }}
+    }}
+    {{
+        const uint r = rb * 8u + frag_row;
+        if (r < R) {{
+            const uint t = r / 3u;
+            const ulong base = (((ulong)split_id * T + t) * 24u + kvh * 3u + (r - t * 3u)) * 128u + qq * {cols_ps}u + frag_col;
+            for (uint c = 0u; c < {cols_ps // 8}u; c++) {{
+                *((device float2*)(part_o + base + c * 8u)) = float2(o_acc[c].thread_elements()[0], o_acc[c].thread_elements()[1]);
+            }}
+        }}
+    }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"ink_gqa_mma_sdpa_{kv_mode}_rp{rp}_spr{spr}",
+        input_names=in_names,
+        output_names=["part_m", "part_l", "part_o"],
+        header=header,
+        source=src,
+    )
+
+
 @lru_cache(maxsize=2)
 def _make_gqa_splitk_reduce_kernel(apply_h128: bool = False):
     """Pass-2 Split-K merge + inline sink logit (+ optional H128 inverse) for fused GQA Flash-Decoding."""
@@ -5211,6 +5476,45 @@ def _make_gqa_splitk_reduce_kernel(apply_h128: bool = False):
     )
 
 
+# Test hook: `{"fixed": n}` or `{"scale": k}` overrides the split-K table below (profiling / tuning only).
+_SDPA_SPLIT_OVERRIDE: dict[str, int] = {}
+
+
+def _gqa_n_splits(span: int, t_cap: int) -> int:
+    """Number of split-K partitions (threadgroups per KV head) for the fused GQA SDPA kernel."""
+    if "fixed" in _SDPA_SPLIT_OVERRIDE:
+        return max(1, int(_SDPA_SPLIT_OVERRIDE["fixed"]))
+    if span < 256:
+        n = 1
+    elif span < 2048:
+        n = 4
+    elif span < 8192:
+        n = 8
+    elif span < 32768:
+        n = 16
+    elif span < 131072:
+        n = 32
+    else:
+        n = 64
+    if n > 1 and "scale" in _SDPA_SPLIT_OVERRIDE:
+        n = max(1, n * int(_SDPA_SPLIT_OVERRIDE["scale"]))
+    return n
+
+
+def _sdpa_mma_enabled() -> bool:
+    if "mma" in _SDPA_SPLIT_OVERRIDE:
+        return bool(_SDPA_SPLIT_OVERRIDE["mma"])
+    return os.environ.get("LAMQ_SDPA_MMA", "1").strip().lower() not in ("0", "", "false", "off")  # default on; LAMQ_SDPA_MMA=0 restores the scalar kernel
+
+
+def _gqa_mma_n_splits(span: int) -> int:
+    """Split-K partitions for the MMA SDPA kernel: about `keys_per_split` keys per threadgroup."""
+    if "mma_fixed" in _SDPA_SPLIT_OVERRIDE:
+        return max(1, int(_SDPA_SPLIT_OVERRIDE["mma_fixed"]))
+    keys_per_split = int(_SDPA_SPLIT_OVERRIDE.get("mma_keys", 256 if span < 32768 else 512))  # tuned on M4 Pro
+    return max(1, min(256, (span + keys_per_split - 1) // keys_per_split))
+
+
 def gqa_relpos_sinks_sdpa_fast(
     q: mx.array,
     KV_buf: mx.array,
@@ -5250,6 +5554,30 @@ def gqa_relpos_sinks_sdpa_fast(
         )[0]
         return h128_rows_f32(out.reshape(T, 24, 128)).reshape(T, 3072) if kv_q4 else out
     span = min(kv_len, 1024 + T) if is_sliding else kv_len
+    if not tree_mode and 2 <= T <= 8 and _sdpa_mma_enabled():
+        kv_mode = "q4" if kv_q4 else ("fp8" if kv_fp8 else "fp16")
+        n_splits = _gqa_mma_n_splits(span)
+        ins = [q.reshape(-1), KV_buf.reshape(-1)]
+        if kv_q4:
+            ins.append(kv_q4_scales.reshape(-1))
+        ins.extend([rel_st.reshape(-1), rel_proj_t_f16.reshape(-1), _u32(T, kv_len, kv_start, q_pos0, kv_cap, int(is_sliding), n_splits)])
+        rp = 8 * ((3 * T + 7) // 8)
+        spr = int(_SDPA_SPLIT_OVERRIDE.get("mma_spr", 4))  # 4 simdgroups per row block: best occupancy on M4 Pro
+        n_thr = 32 * (rp // 8) * spr
+        pm, pl, po = _make_gqa_mma_sdpa_kernel(kv_mode, rp, spr)(
+            inputs=ins,
+            grid=(n_thr, 8 * n_splits, 1),
+            threadgroup=(n_thr, 1, 1),
+            output_shapes=[(n_splits, T, 24), (n_splits, T, 24), (n_splits, T, 24, 128)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return _make_gqa_splitk_reduce_kernel(apply_h128=kv_q4)(
+            inputs=[pm.reshape(-1), pl.reshape(-1), po.reshape(-1), q_in.reshape(-1), sink_w_f16.reshape(-1), _u32(T, n_splits)],
+            grid=(128, 24 * T, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(T, 3072)],
+            output_dtypes=[mx.float32],
+        )[0]
     env_fused_raw = os.environ.get("LAMQ_FUSED_SDPA", "1" if _is_m4() else "0").strip().lower()
     force_fused = env_fused_raw in ("force", "2")
     env_fused = env_fused_raw != "0"
@@ -5268,18 +5596,7 @@ def gqa_relpos_sinks_sdpa_fast(
     if use_fused:
         kv_mode = "q4" if kv_q4 else ("fp8" if kv_fp8 else "fp16")
         t_cap = 1 if T == 1 else (4 if T <= 4 else 8)
-        if span < 256:
-            n_splits = 1
-        elif span < 2048:
-            n_splits = 4
-        elif span < 8192:
-            n_splits = 8
-        elif span < 32768:
-            n_splits = 16
-        elif span < 131072:
-            n_splits = 32
-        else:
-            n_splits = 64
+        n_splits = _gqa_n_splits(span, t_cap)
         split_k = n_splits > 1
         kern = _make_gqa_fused_sdpa_kernel(tree_mode=tree_mode, kv_mode=kv_mode, t_cap=t_cap, split_k=split_k)
         ins = [q.reshape(-1), KV_buf.reshape(-1)]

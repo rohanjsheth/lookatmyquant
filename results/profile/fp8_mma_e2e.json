@@ -1,0 +1,570 @@
+{
+  "meta": {
+    "time": "2026-11-26T02:00:55",
+    "device": "Apple M4 Pro",
+    "architecture": "applegpu_g16s",
+    "memory_gb": 25.8,
+    "macos": "27.2.1",
+    "mlx": "0.32.4",
+    "model": "/Users/rohansheth/.cache/huggingface/hub/models--shinmegamiboson--Inkling-2-Mini-LookAtMyQuant-11.2GB/snapshots/7191658901060d7c80871eb27413010c3e563b8c",
+    "global_kv": "fp8",
+    "args": {
+      "layer": "e2e",
+      "model": "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB",
+      "drafter": "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter",
+      "out": "results/profile/fp8_mma_e2e.json",
+      "contexts": [
+        512,
+        8192,
+        32768,
+        65536
+      ],
+      "widths": [
+        1,
+        4,
+        5,
+        8
+      ],
+      "head": "ordered",
+      "warmup": 5,
+      "reps": 20,
+      "stage_reps": 3,
+      "prompts": "chat,code_write,code_edit,agent_30k",
+      "prompts_file": null,
+      "e2e_reps": 3,
+      "max_tokens": null,
+      "seed": 0,
+      "temp": 1.0,
+      "top_p": 1.0,
+      "draft_len": 4,
+      "spec_threshold": 0.65,
+      "no_ngram": false,
+      "max_thinking_tokens": null,
+      "no_thinking": false,
+      "no_prompt_reuse": false,
+      "prefill_chunk": 1024,
+      "drafter_window": 4096,
+      "mlx_cache_limit_mb": 512,
+      "bw_gb": 1.0
+    },
+    "bandwidth_gbs_start": 253.2,
+    "load_s": 6.01,
+    "bandwidth_gbs_end": 254.4
+  },
+  "e2e": {
+    "rows": [
+      {
+        "prompt": "chat",
+        "prompt_tokens": 38,
+        "max_tokens": 384,
+        "natural": [
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 38,
+            "prompt_cached_tokens": 0,
+            "tokens": 383,
+            "generated_tokens": 384,
+            "prompt_s": 0.2774,
+            "drafter_prompt_s": 0.0013,
+            "rounds_s": 11.789,
+            "decode_tok_s": 32.49,
+            "rounds": 148,
+            "tokens_per_check": 1.91,
+            "branch_hits": 0,
+            "ngram_rounds": 0,
+            "ngram_accepted": 0,
+            "ngram_first_rejects": 0,
+            "median_round_ms": 53.43,
+            "serial_steps": 101,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 11.572,
+            "peak_gb": 12.482
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 38,
+            "prompt_cached_tokens": 0,
+            "tokens": 383,
+            "generated_tokens": 384,
+            "prompt_s": 0.2571,
+            "drafter_prompt_s": 0.0002,
+            "rounds_s": 10.6914,
+            "decode_tok_s": 35.82,
+            "rounds": 158,
+            "tokens_per_check": 1.97,
+            "branch_hits": 0,
+            "ngram_rounds": 0,
+            "ngram_accepted": 0,
+            "ngram_first_rejects": 0,
+            "median_round_ms": 52.42,
+            "serial_steps": 72,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 11.574,
+            "peak_gb": 11.895
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 38,
+            "prompt_cached_tokens": 0,
+            "tokens": 383,
+            "generated_tokens": 384,
+            "prompt_s": 0.2569,
+            "drafter_prompt_s": 0.0002,
+            "rounds_s": 11.1949,
+            "decode_tok_s": 34.21,
+            "rounds": 167,
+            "tokens_per_check": 1.85,
+            "branch_hits": 0,
+            "ngram_rounds": 0,
+            "ngram_accepted": 0,
+            "ngram_first_rejects": 0,
+            "median_round_ms": 52.27,
+            "serial_steps": 74,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 11.573,
+            "peak_gb": 11.895
+          }
+        ],
+        "natural_tok_s": {
+          "median": 34.21,
+          "p10": 32.49,
+          "p90": 35.82,
+          "n": 3
+        },
+        "attributed_tok_s": 33.21,
+        "attributed_rounds": 249,
+        "phases": {
+          "verify": {
+            "ms_per_round": 42.488,
+            "share": 0.917,
+            "calls": 249
+          },
+          "draft": {
+            "ms_per_round": 2.189,
+            "share": 0.047,
+            "calls": 148
+          },
+          "accept": {
+            "ms_per_round": 0.465,
+            "share": 0.01,
+            "calls": 249
+          },
+          "commit": {
+            "ms_per_round": 0.459,
+            "share": 0.01,
+            "calls": 148
+          },
+          "drafter_ctx": {
+            "ms_per_round": 0.373,
+            "share": 0.008,
+            "calls": 249
+          },
+          "other_python": {
+            "ms_per_round": 0.337,
+            "share": 0.007
+          }
+        },
+        "pipelining_gain": 1.03
+      },
+      {
+        "prompt": "code_write",
+        "prompt_tokens": 45,
+        "max_tokens": 512,
+        "natural": [
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 45,
+            "prompt_cached_tokens": 0,
+            "tokens": 466,
+            "generated_tokens": 467,
+            "prompt_s": 0.2791,
+            "drafter_prompt_s": 0.0003,
+            "rounds_s": 9.4813,
+            "decode_tok_s": 49.15,
+            "rounds": 150,
+            "tokens_per_check": 3.06,
+            "branch_hits": 0,
+            "ngram_rounds": 18,
+            "ngram_accepted": 62,
+            "ngram_first_rejects": 4,
+            "median_round_ms": 60.1,
+            "serial_steps": 8,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 11.623,
+            "peak_gb": 11.919
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 45,
+            "prompt_cached_tokens": 0,
+            "tokens": 511,
+            "generated_tokens": 512,
+            "prompt_s": 0.2772,
+            "drafter_prompt_s": 0.0003,
+            "rounds_s": 10.9263,
+            "decode_tok_s": 46.77,
+            "rounds": 173,
+            "tokens_per_check": 2.82,
+            "branch_hits": 0,
+            "ngram_rounds": 10,
+            "ngram_accepted": 33,
+            "ngram_first_rejects": 1,
+            "median_round_ms": 59.55,
+            "serial_steps": 24,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 11.627,
+            "peak_gb": 11.921
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 45,
+            "prompt_cached_tokens": 0,
+            "tokens": 511,
+            "generated_tokens": 512,
+            "prompt_s": 0.2781,
+            "drafter_prompt_s": 0.0022,
+            "rounds_s": 10.4758,
+            "decode_tok_s": 48.78,
+            "rounds": 163,
+            "tokens_per_check": 3.01,
+            "branch_hits": 0,
+            "ngram_rounds": 15,
+            "ngram_accepted": 54,
+            "ngram_first_rejects": 2,
+            "median_round_ms": 59.7,
+            "serial_steps": 24,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 11.624,
+            "peak_gb": 11.919
+          }
+        ],
+        "natural_tok_s": {
+          "median": 48.78,
+          "p10": 46.77,
+          "p90": 49.15,
+          "n": 3
+        },
+        "attributed_tok_s": 48.6,
+        "attributed_rounds": 158,
+        "phases": {
+          "verify": {
+            "ms_per_round": 55.458,
+            "share": 0.914,
+            "calls": 158
+          },
+          "draft": {
+            "ms_per_round": 3.123,
+            "share": 0.051,
+            "calls": 132
+          },
+          "commit": {
+            "ms_per_round": 0.612,
+            "share": 0.01,
+            "calls": 150
+          },
+          "accept": {
+            "ms_per_round": 0.55,
+            "share": 0.009,
+            "calls": 158
+          },
+          "drafter_ctx": {
+            "ms_per_round": 0.428,
+            "share": 0.007,
+            "calls": 158
+          },
+          "other_python": {
+            "ms_per_round": 0.513,
+            "share": 0.008
+          }
+        },
+        "pipelining_gain": 1.004
+      },
+      {
+        "prompt": "code_edit",
+        "prompt_tokens": 2252,
+        "max_tokens": 1024,
+        "natural": [
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 2252,
+            "prompt_cached_tokens": 0,
+            "tokens": 1023,
+            "generated_tokens": 1024,
+            "prompt_s": 5.6218,
+            "drafter_prompt_s": 0.0003,
+            "rounds_s": 25.4537,
+            "decode_tok_s": 40.19,
+            "rounds": 353,
+            "tokens_per_check": 2.52,
+            "branch_hits": 0,
+            "ngram_rounds": 44,
+            "ngram_accepted": 176,
+            "ngram_first_rejects": 13,
+            "median_round_ms": 56.29,
+            "serial_steps": 136,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 12.293,
+            "peak_gb": 14.163
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 2252,
+            "prompt_cached_tokens": 2251,
+            "tokens": 1023,
+            "generated_tokens": 1024,
+            "prompt_s": 0.0443,
+            "drafter_prompt_s": 0.0003,
+            "rounds_s": 25.5502,
+            "decode_tok_s": 40.04,
+            "rounds": 415,
+            "tokens_per_check": 2.36,
+            "branch_hits": 0,
+            "ngram_rounds": 29,
+            "ngram_accepted": 67,
+            "ngram_first_rejects": 15,
+            "median_round_ms": 56.29,
+            "serial_steps": 45,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 12.288,
+            "peak_gb": 12.373
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 2252,
+            "prompt_cached_tokens": 2251,
+            "tokens": 793,
+            "generated_tokens": 794,
+            "prompt_s": 0.0413,
+            "drafter_prompt_s": 0.0003,
+            "rounds_s": 18.9865,
+            "decode_tok_s": 41.77,
+            "rounds": 314,
+            "tokens_per_check": 2.5,
+            "branch_hits": 0,
+            "ngram_rounds": 33,
+            "ngram_accepted": 70,
+            "ngram_first_rejects": 12,
+            "median_round_ms": 59.77,
+            "serial_steps": 8,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 12.287,
+            "peak_gb": 12.353
+          }
+        ],
+        "natural_tok_s": {
+          "median": 40.19,
+          "p10": 40.04,
+          "p90": 41.77,
+          "n": 3
+        },
+        "attributed_tok_s": 38.99,
+        "attributed_rounds": 489,
+        "phases": {
+          "verify": {
+            "ms_per_round": 49.05,
+            "share": 0.914,
+            "calls": 489
+          },
+          "draft": {
+            "ms_per_round": 2.598,
+            "share": 0.048,
+            "calls": 309
+          },
+          "commit": {
+            "ms_per_round": 0.628,
+            "share": 0.012,
+            "calls": 353
+          },
+          "accept": {
+            "ms_per_round": 0.521,
+            "share": 0.01,
+            "calls": 489
+          },
+          "drafter_ctx": {
+            "ms_per_round": 0.426,
+            "share": 0.008,
+            "calls": 489
+          },
+          "other_python": {
+            "ms_per_round": 0.433,
+            "share": 0.008
+          }
+        },
+        "pipelining_gain": 1.031
+      },
+      {
+        "prompt": "agent_30k",
+        "prompt_tokens": 30047,
+        "max_tokens": 384,
+        "natural": [
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 30047,
+            "prompt_cached_tokens": 0,
+            "tokens": 276,
+            "generated_tokens": 277,
+            "prompt_s": 86.5394,
+            "drafter_prompt_s": 0.0008,
+            "rounds_s": 8.7247,
+            "decode_tok_s": 31.63,
+            "rounds": 118,
+            "tokens_per_check": 2.14,
+            "branch_hits": 0,
+            "ngram_rounds": 11,
+            "ngram_accepted": 24,
+            "ngram_first_rejects": 4,
+            "median_round_ms": 62.86,
+            "serial_steps": 24,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 13.215,
+            "peak_gb": 15.023
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 30047,
+            "prompt_cached_tokens": 30046,
+            "tokens": 383,
+            "generated_tokens": 384,
+            "prompt_s": 0.0555,
+            "drafter_prompt_s": 0.0011,
+            "rounds_s": 11.6958,
+            "decode_tok_s": 32.75,
+            "rounds": 173,
+            "tokens_per_check": 2.16,
+            "branch_hits": 0,
+            "ngram_rounds": 17,
+            "ngram_accepted": 28,
+            "ngram_first_rejects": 6,
+            "median_round_ms": 62.98,
+            "serial_steps": 9,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 13.214,
+            "peak_gb": 13.361
+          },
+          {
+            "mode": "dspark_adaptive_sample",
+            "prompt_tokens": 30047,
+            "prompt_cached_tokens": 30046,
+            "tokens": 383,
+            "generated_tokens": 384,
+            "prompt_s": 0.0532,
+            "drafter_prompt_s": 0.0008,
+            "rounds_s": 11.6268,
+            "decode_tok_s": 32.94,
+            "rounds": 165,
+            "tokens_per_check": 2.18,
+            "branch_hits": 0,
+            "ngram_rounds": 12,
+            "ngram_accepted": 27,
+            "ngram_first_rejects": 2,
+            "median_round_ms": 63.25,
+            "serial_steps": 24,
+            "temp": 1.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "eff_margin": 0.0,
+            "thinking_capped": false,
+            "thinking_tokens": 0,
+            "active_gb": 13.214,
+            "peak_gb": 13.359
+          }
+        ],
+        "natural_tok_s": {
+          "median": 32.75,
+          "p10": 31.63,
+          "p90": 32.94,
+          "n": 3
+        },
+        "attributed_tok_s": 30.89,
+        "attributed_rounds": 142,
+        "phases": {
+          "verify": {
+            "ms_per_round": 57.742,
+            "share": 0.918,
+            "calls": 142
+          },
+          "draft": {
+            "ms_per_round": 3.108,
+            "share": 0.049,
+            "calls": 107
+          },
+          "commit": {
+            "ms_per_round": 0.668,
+            "share": 0.011,
+            "calls": 118
+          },
+          "accept": {
+            "ms_per_round": 0.512,
+            "share": 0.008,
+            "calls": 142
+          },
+          "drafter_ctx": {
+            "ms_per_round": 0.397,
+            "share": 0.006,
+            "calls": 142
+          },
+          "other_python": {
+            "ms_per_round": 0.496,
+            "share": 0.008
+          }
+        },
+        "pipelining_gain": 1.06
+      }
+    ]
+  }
+}

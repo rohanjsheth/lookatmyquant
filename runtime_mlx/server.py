@@ -995,6 +995,8 @@ class Engine:
                 self.drafter,
                 ids,
                 draft_len=getattr(self.args, "draft_len", None),
+                short_draft_len=getattr(self.args, "short_draft_len", 6),
+                short_draft_until=getattr(self.args, "short_draft_until", 16384),
                 spec_threshold=getattr(self.args, "spec_threshold", None),
                 tree=tree,
                 ngram=bool(getattr(self.args, "ngram", False)),
@@ -1760,6 +1762,11 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--draft-len", type=int, default=None,
                    help="MLX DSpark draft block length (2-8; default adaptive)")
+    p.add_argument("--short-draft-len", type=int, default=6,
+                   help="MLX DSpark draft length while the context is below --short-draft-until tokens when --draft-len "
+                        "is set (2-8, default 6; 0 disables); --draft-len applies from there on")
+    p.add_argument("--short-draft-until", type=int, default=16384,
+                   help="context length (tokens) where --short-draft-len hands over to --draft-len (default 16384)")
     p.add_argument("--spec-threshold", type=float, default=None,
                    help="MLX DSpark per-round softmax confidence threshold (0-1, e.g. 0.65) to shrink verify width on uncertain tokens")
     p.add_argument("--tree", default=None,
@@ -1797,6 +1804,11 @@ def serve(args: argparse.Namespace) -> int:
     draft_len = getattr(args, "draft_len", None)
     if draft_len is not None and not (2 <= draft_len <= 8):
         raise SystemExit("--draft-len must be between 2 and 8")
+    short_dl = getattr(args, "short_draft_len", None)
+    if short_dl is not None and short_dl != 0 and not (2 <= short_dl <= 8):
+        raise SystemExit("--short-draft-len must be 0 (off) or between 2 and 8")
+    if getattr(args, "short_draft_until", 16384) < 0:
+        raise SystemExit("--short-draft-until must be >= 0")
     spec_thr = getattr(args, "spec_threshold", None)
     if spec_thr is not None and not (0.0 <= spec_thr <= 1.0):
         raise SystemExit("--spec-threshold must be between 0 and 1")
