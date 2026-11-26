@@ -250,7 +250,7 @@ def builtin_prompts(tok, corpus_ids: list[int]) -> dict[str, dict[str, Any]]:
             "max_tokens": 1024,
         },
     }
-    for n in (30_000, 60_000):
+    for n in (8_000, 16_000, 24_000, 30_000, 60_000):
         prompts[f"agent_{n // 1000}k"] = {
             "lazy_messages": (lambda n=n: [{"role": "user", "content": "Here is part of a codebase:\n\n" + ctx_text(n) + "\n\nIn this code, what does `commit_tree_verify` do and when is it called? Answer briefly."}]),
             "max_tokens": 384,
@@ -311,6 +311,14 @@ def load_stack(args, need_drafter: bool):
 
             w_path, cfg_path = resolve_drafter_files(drafter_path, fallback_config=model_path / "config.json")
             drafter = DSparkDrafterMLX(w_path, cfg_path, global_window=args.drafter_window)
+    if drafter is not None and args.extra_drafters:
+        from . import load_drafter
+
+        drafter = [drafter]
+        for spec in args.extra_drafters.split(","):
+            path, _, flag = spec.partition("@")
+            kw = {"quantize": False} if flag == "bf16" else {}
+            drafter.append(load_drafter(resolve_path(path), fallback_config=model_path / "config.json", global_window=args.drafter_window, **kw))
     return outer, inner, tok, drafter, round(_now() - t0, 2), str(model_path)
 
 
@@ -759,12 +767,14 @@ class PhaseTimer:
 
 
 def run_e2e(args, outer, inner, tok, drafter, model_mod) -> dict[str, Any]:
+    drafters = drafter if isinstance(drafter, list) else [drafter]
+    drafter = drafters[0]
     from ..runtime import _eos_ids, encode_messages
     from . import generate as gen_mod
     from .generate import PromptCache, stream_dspark
 
     names = _parse_list(args.prompts, str)
-    need_ctx = 200_000 if "recall_200k" in names else (60_000 if "agent_60k" in names else 30_000)
+    need_ctx = 200_000 if "recall_200k" in names else (60_000 if "agent_60k" in names else 30_000)  # covers agent_8k..30k
     corpus_ids, _ = build_corpus_ids(tok, need_ctx + 1024)
     prompts = builtin_prompts(tok, corpus_ids)
     if args.prompts_file:
@@ -776,13 +786,15 @@ def run_e2e(args, outer, inner, tok, drafter, model_mod) -> dict[str, Any]:
 
     variants = _parse_variants(args.variants) if args.variants else None
 
-    def run_once(ids, max_tokens, pc, timer: PhaseTimer | None, draft_len: int | None = None, short_draft_len: int | None = None) -> tuple[dict[str, Any], list[int]]:
+    def run_once(ids, max_tokens, pc, timer: PhaseTimer | None, draft_len: int | None = None, short_draft_len: int | None = None,
+                 spec_threshold: float | None = None, short_until: int | None = None, drf: int = 0) -> tuple[dict[str, Any], list[int]]:
         stats: dict[str, Any] = {}
         out_ids: list[int] = []
         gen = stream_dspark(
-            outer, drafter, ids, max_tokens=max_tokens, eos_ids=eos, adaptive=True,
+            outer, drafters[drf], ids, max_tokens=max_tokens, eos_ids=eos, adaptive=True,
             draft_len=draft_len or args.draft_len, short_draft_len=short_draft_len if short_draft_len is not None else args.short_draft_len,
-            short_draft_until=args.short_draft_until, spec_threshold=args.spec_threshold, temp=args.temp, top_p=args.top_p,
+            short_draft_until=short_until if short_until is not None else args.short_draft_until,
+            spec_threshold=spec_threshold if spec_threshold is not None else args.spec_threshold, temp=args.temp, top_p=args.top_p,
             ngram=not args.no_ngram, max_thinking_tokens=args.max_thinking_tokens, stats_out=stats,
             prefill_chunk=args.prefill_chunk, prompt_cache=pc,
         )
@@ -806,7 +818,9 @@ def run_e2e(args, outer, inner, tok, drafter, model_mod) -> dict[str, Any]:
         max_tokens = args.max_tokens or spec["max_tokens"]
         pc = PromptCache(max_entries=1, min_tokens=256) if not args.no_prompt_reuse else None
         if variants is not None:
-            results.append(_run_variants(name, ids, max_tokens, pc, variants, run_once, tok, args, expect=spec.get("expect")))
+            pcs = {i: (PromptCache(max_entries=1, min_tokens=256) if not args.no_prompt_reuse else None) for i in range(len(drafters))}
+            results.append(_run_variants(name, ids, max_tokens, pcs, variants, run_once, tok, args, expect=spec.get("expect")))
+            del pcs
             del pc
             mx.clear_cache()
             continue
@@ -894,7 +908,11 @@ def _run_variants(name, ids, max_tokens, pc, variants, run_once, tok, args, expe
             try:
                 mx.random.seed(args.seed + rep)
                 mx.reset_peak_memory()
-                stats, out_ids = run_once(ids, max_tokens, pc, None, draft_len=v.get("dl"), short_draft_len=v.get("sdl"))
+                drf = int(v.get("drf", 0))
+                stats, out_ids = run_once(
+                    ids, max_tokens, pc[drf] if isinstance(pc, dict) else pc, None, draft_len=v.get("dl"), short_draft_len=v.get("sdl"),
+                    spec_threshold=(v["thr"] / 100.0) if "thr" in v else None, short_until=v.get("sdu"), drf=drf,
+                )
             finally:
                 _reset_kernels()
             per[vn].append(stats)
@@ -942,6 +960,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("layer", choices=("micro", "stages", "e2e", "all"))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--drafter", default=DEFAULT_DRAFTER)
+    ap.add_argument("--extra-drafters", default=None, help="comma list of extra drafter paths (suffix @bf16 = no quantization); variant key drf=N picks one (0 = --drafter)")
     ap.add_argument("--out", default=None, help="write the full JSON report here")
     # micro / stages
     ap.add_argument("--contexts", type=_parse_list, default=_parse_list("512,8k,32k,64k"), help="context lengths, e.g. 512,8k,32k,64k,128k,200k")
@@ -954,7 +973,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompts", default="chat,code_write,code_edit,agent_30k", help="built-ins: chat, code_write, code_edit, agent_30k, agent_60k, recall_200k")
     ap.add_argument("--prompts-file", default=None, help="extra JSONL prompts: {name, messages|prompt, max_tokens}")
     ap.add_argument("--e2e-reps", type=int, default=3)
-    ap.add_argument("--variants", default=None, help="e2e A/B, interleaved per rep, e.g. mma=0:rht=0:moe=0:dl=4,mma=1:dl=4:sdl=6 (keys mma/rht/moe/dl/sdl; first = baseline)")
+    ap.add_argument("--variants", default=None, help="e2e A/B, interleaved per rep, e.g. mma=0:rht=0:moe=0:dl=4,mma=1:dl=4:sdl=6 (keys mma/rht/moe/dl/sdl, thr = spec threshold x100, sdu = short-draft-until; first = baseline)")
     ap.add_argument("--mma", choices=("env", "off", "on", "ab"), default="env", help="micro: SDPA kernel; ab = old and MMA at every point")
     ap.add_argument("--max-tokens", type=int, default=None, help="override every prompt's max_tokens")
     ap.add_argument("--seed", type=int, default=0)
