@@ -7,7 +7,7 @@ Turnkey setup guide for running **Inkling-2-Mini (`11.2GB` Fast-Refresh v5)** lo
 ---
 
 ## Why `11.2GB v5` + `m4-pro-opts`
-- **Model:** `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB` (`11.16 GB` weights, 3.43 bpp) + `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter` (`179 MB` 4-bit DSpark).
+- **Model:** `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-11.2GB` (`11.16 GB` weights, 3.43 bpp) + `incoai/Inkling-2-Mini-DFlash2` (5-layer DFlash 2 drafter, 990 MB BF16 on disk, quantized to ~260 MB 4-bit on load). The stock `shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter` (179 MB 4-bit DSpark) still works with the same flags; at `temp=1.0` DFlash 2 measured 1.14x on chat, 1.08x at 30k agent context and about even on code / 60k (`results/profile/fp8_drafter_h2h.json`).
 - **Measured on M4 Pro 24 GB (`m4-pro-opts`):**
   - **Quality:** **96.7%** GSM8K (`194/200`) + HumanEval strict (`158/164`) with `--max-thinking-tokens 960` — surpassing the 18.89 GB BF16 teacher (`95.7%`).
   - **Speed (`temp=1.0`, awake):** **37–59 tok/s** short/code edits, **29–44 tok/s** at 30k–45k agent context, **19–29 tok/s** at 60k (**0.4–0.6s** NVMe cache reload), **18–19 tok/s** at 90k (`fp8`), **14.6 tok/s** at 200k (`q4`, **5/5 recall**).
@@ -59,7 +59,7 @@ Add the following to `~/.zshrc` (then run `source ~/.zshrc`):
 # LookAtMyQuant Inkling-2-Mini 11.2GB v5 (24 GB Apple Silicon)
 _lamq_serve() {
   local -a cmd=(~/lookatmyquant/.venv/bin/lamq serve "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-$1"
-    --drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter
+    --drafter incoai/Inkling-2-Mini-DFlash2
     --port 8080 --context 262144 --max-tokens 32768
     --prompt-cache 0 --prompt-cache-dir ~/.cache/lamq-kv --prompt-cache-gb 24
     --prefill-chunk 1024 --draft-len 4 --spec-threshold 0.65 --ngram --drafter-window 4096 --mlx-cache-limit-mb 512
