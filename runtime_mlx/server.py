@@ -1004,7 +1004,7 @@ class Engine:
                 draft_len=getattr(self.args, "draft_len", None),
                 short_draft_len=getattr(self.args, "short_draft_len", 6),
                 short_draft_until=getattr(self.args, "short_draft_until", 16384),
-                spec_threshold=getattr(self.args, "spec_threshold", None),
+                spec_threshold=getattr(self.args, "spec_threshold", 0.65),
                 tree=tree,
                 ngram=bool(getattr(self.args, "ngram", False)),
                 **common,
@@ -1782,8 +1782,9 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
                         "is set (2-8, default 6; 0 disables); --draft-len applies from there on")
     p.add_argument("--short-draft-until", type=int, default=16384,
                    help="context length (tokens) where --short-draft-len hands over to --draft-len (default 16384)")
-    p.add_argument("--spec-threshold", type=float, default=None,
-                   help="MLX DSpark per-round softmax confidence threshold (0-1, e.g. 0.65) to shrink verify width on uncertain tokens")
+    p.add_argument("--spec-threshold", type=float, default=0.65,
+                   help="MLX per-round draft confidence threshold (0-1, default 0.65; 0 disables) that shrinks the verify "
+                        "width on uncertain tokens (off measured 6-17%% slower on M4 Pro at temp 1.0)")
     p.add_argument("--tree", default=None,
                    help="MLX draft tree topology (e.g. 2-2, 3-2, 4-3, 4-2-1). Greedy with any drafter; at temp > 0 "
                         "only with a DFlash 2 drafter (lossless multi-draft sampling), otherwise bypassed")
