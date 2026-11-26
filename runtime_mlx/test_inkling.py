@@ -616,6 +616,51 @@ def test_mma_sdpa_matches_fused_kernel() -> None:
         fk._SDPA_SPLIT_OVERRIDE.update(saved)
 
 
+def test_mma_sdpa_tree_matches_fused_kernel() -> None:
+    """Tree-masked MMA GQA SDPA matches the scalar fused tree kernel for every topology, KV mode and layout."""
+    from runtime_mlx.inkling import fast_kernels as fk
+    from runtime_mlx.inkling.drafter import TREE_TOPOLOGIES
+
+    rng = np.random.default_rng(777)
+    rp = mx.array(rng.normal(0, 0.3, (1024, 16)).astype(np.float16))
+    sw = mx.array(rng.normal(0, 0.02, (24, 2304)).astype(np.float16))
+    saved = dict(fk._SDPA_SPLIT_OVERRIDE)
+    try:
+        for mode in ("fp16", "fp8", "q4"):
+            for q_pos0, kv_len_hist, kv_start, sliding in ((40, 40, 0, False), (3000, 3000, 0, False), (5000, 1064, 3936, True)):
+                for name, parents in TREE_TOPOLOGIES.items():
+                    spec = fk.make_tree_spec(parents)
+                    T = spec["T"]
+                    kv_len = kv_len_hist + T
+                    cap = ((kv_len + 255) // 256) * 256
+                    kv16 = mx.array(rng.normal(0, 0.09, (2, 8, cap, 128)).astype(np.float16))
+                    sc = None
+                    if sliding or mode == "fp16":
+                        kv, fp8 = kv16, False
+                    elif mode == "fp8":
+                        kv, fp8 = fk.fp8_e4m3_quantize_f16_to_u8(kv16), True
+                    else:
+                        (kv, sc), fp8 = fk.kv_h128_q4_quantize(kv16), False
+                    q = mx.array(rng.normal(0, 2.0, (T, 3072)).astype(np.float32))
+                    rel = mx.array(rng.normal(0, 0.5, (T, 384)).astype(np.float32))
+                    qin = mx.array(rng.normal(0, 1.0, (T, 2304)).astype(np.float32))
+                    args = (q, kv, rel, rp, qin, sw, T, kv_len, kv_start, q_pos0, cap, sliding)
+                    kw = dict(kv_fp8=fp8, kv_q4_scales=sc, tree_depth=spec["depth_mx"], tree_mask=spec["mask_mx"])
+                    fk._SDPA_SPLIT_OVERRIDE.clear()
+                    fk._SDPA_SPLIT_OVERRIDE["mma"] = 0
+                    ref = np.array(fk.gqa_relpos_sinks_sdpa_fast(*args, **kw))
+                    for keys in (64, 256):
+                        fk._SDPA_SPLIT_OVERRIDE.clear()
+                        fk._SDPA_SPLIT_OVERRIDE.update({"mma": 1, "mma_keys": keys})
+                        out = np.array(fk.gqa_relpos_sinks_sdpa_fast(*args, **kw))
+                        assert np.all(np.isfinite(out)), (mode, q_pos0, sliding, name, keys)
+                        rel_err = float(np.max(np.abs(out - ref)) / np.max(np.abs(ref)))
+                        assert rel_err < 2e-3, (mode, q_pos0, sliding, name, keys, rel_err)
+    finally:
+        fk._SDPA_SPLIT_OVERRIDE.clear()
+        fk._SDPA_SPLIT_OVERRIDE.update(saved)
+
+
 def test_rht_out_fast_matches_generic() -> None:
     """The one-launch Kronecker RHT-out kernel matches `rht_apply_out` for every Inkling output width."""
     from runtime_mlx.inkling import fast_kernels as fk
@@ -1005,6 +1050,7 @@ def main() -> None:
     test_tree_spec_and_kernels()
     test_compressed_global_kv()
     test_mma_sdpa_matches_fused_kernel()
+    test_mma_sdpa_tree_matches_fused_kernel()
     test_rht_out_fast_matches_generic()
     test_compressed_global_kv_snapshot_isolation()
     test_nvfp4_unified_moe_all_modes()

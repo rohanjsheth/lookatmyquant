@@ -5294,7 +5294,7 @@ inline half4 fp8x4_to_half4(uchar4 u) {
 
 
 @lru_cache(maxsize=48)
-def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4):
+def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4, tree_mode: bool = False):
     """Split-K GQA Flash-Decoding for `2 <= T <= 8` on simdgroup 8x8 MMA (non-tree, causal; sliding or global).
 
     One threadgroup per (KV head, split) with `spr * rp / 8` simdgroups. The `R = 3T` query rows sharing a
@@ -5318,6 +5318,8 @@ def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4):
     cols_ps = 128 // spr                   # output columns per simdgroup in P V
     q_rot = "qv = h128_vec(qv, lane);" if kv_mode == "q4" else ""
     in_names = ["q", "KV"] + (["KV_sc"] if kv_mode == "q4" else []) + ["rel_st", "rel_proj_t", "meta"]
+    if tree_mode:  # token t sits at q_pos0 + tree_depth[t] and sees new keys only along its ancestor bitmask
+        in_names += ["tree_depth", "tree_mask"]
     n_load = (16 + n_simd - 1) // n_simd
     load_rows = "\n        ".join(
         f"{{ const uint r = simd + {p * n_simd}u; if (r < 16u) {{ if (r < r_hi) {{ {_gqa_kv_stage_row(kv_mode, 'tile0 + r')} }} "
@@ -5346,7 +5348,7 @@ def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4):
 
     const int min_pos_all = is_sliding ? ((int)q_pos0 - 1023) : 0;
     const uint tg_lo = (min_pos_all > (int)kv_start) ? (uint)(min_pos_all - (int)kv_start) : 0u;
-    const uint tg_hi = min(kv_len, (q_pos0 + T - 1u >= kv_start) ? (q_pos0 + T - kv_start) : 0u);
+    const uint tg_hi = {"kv_len" if tree_mode else "min(kv_len, (q_pos0 + T - 1u >= kv_start) ? (q_pos0 + T - kv_start) : 0u)"};
     const uint tg_span = (tg_hi > tg_lo) ? (tg_hi - tg_lo) : 0u;
     const uint chunk = (((tg_span + n_splits - 1u) / n_splits) + 15u) & ~15u;
     const uint sbeg = min(tg_hi, tg_lo + split_id * chunk);
@@ -5418,15 +5420,17 @@ def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4):
             #pragma unroll
             for (uint it = 0u; it < {rows_ps // 2}u; it++) {{
                 const uint r = rb * 8u + qq * {rows_ps}u + it * 2u + (lane >> 4u);
-                const uint q_pos_k = q_pos0 + r / 3u;
+                const uint tt = (r < R) ? r / 3u : 0u;
+                const uint q_pos_k = q_pos0 + {"tree_depth[tt]" if tree_mode else "tt"};
                 const int min_pos_k = is_sliding ? ((int)q_pos_k - 1023) : 0;
                 const uint jlo = (min_pos_k > (int)kv_start) ? (uint)(min_pos_k - (int)kv_start) : 0u;
-                const uint jhi = (r < R) ? min(kv_len, (q_pos_k >= kv_start) ? (q_pos_k - kv_start + 1u) : 0u) : 0u;
-                const bool valid = (key < r_hi) && (j >= jlo) && (j < jhi);
+                const uint jhi = (r < R) ? {"kv_len" if tree_mode else "min(kv_len, (q_pos_k >= kv_start) ? (q_pos_k - kv_start + 1u) : 0u)"} : 0u;
+                bool valid = (key < r_hi) && (j >= jlo) && (j < jhi);
+                uint dist = q_pos_k - (kv_start + j);
+                {"if (valid && j >= kv_len - T) { const uint u = j - (kv_len - T); if (((tree_mask[tt] >> u) & 1u) == 0u) valid = false; else dist = tree_depth[tt] - tree_depth[u]; }" if tree_mode else ""}
                 float s = -1e30f;
                 if (valid) {{
                     s = S_s[r * 20u + key]{" + S2_s[r * 20u + key]" if spr == 4 else ""};
-                    const uint dist = q_pos_k - (kv_start + j);
                     if (dist < 1024u) {{
                         const device half4* rp4 = (const device half4*)(rel_proj_t + (ulong)dist * 16u);
                         const threadgroup float4* rs4 = (const threadgroup float4*)(RS_s + r * 16u);
@@ -5500,7 +5504,7 @@ def _make_gqa_mma_sdpa_kernel(kv_mode: str, rp: int, spr: int = 4):
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"ink_gqa_mma_sdpa_{kv_mode}_rp{rp}_spr{spr}",
+        name=f"ink_gqa_mma_sdpa_{kv_mode}_rp{rp}_spr{spr}_tr{int(tree_mode)}",
         input_names=in_names,
         output_names=["part_m", "part_l", "part_o"],
         header=header,
@@ -5661,17 +5665,19 @@ def gqa_relpos_sinks_sdpa_fast(
         )[0]
         return h128_rows_f32(out.reshape(T, 24, 128)).reshape(T, 3072) if kv_q4 else out
     span = min(kv_len, 1024 + T) if is_sliding else kv_len
-    if not tree_mode and 2 <= T <= 8 and _sdpa_mma_enabled():
+    if 2 <= T <= 8 and _sdpa_mma_enabled():
         kv_mode = "q4" if kv_q4 else ("fp8" if kv_fp8 else "fp16")
         n_splits = _gqa_mma_n_splits(span)
         ins = [q.reshape(-1), KV_buf.reshape(-1)]
         if kv_q4:
             ins.append(kv_q4_scales.reshape(-1))
         ins.extend([rel_st.reshape(-1), rel_proj_t_f16.reshape(-1), _u32(T, kv_len, kv_start, q_pos0, kv_cap, int(is_sliding), n_splits)])
+        if tree_mode:
+            ins.extend([tree_depth, tree_mask])
         rp = 8 * ((3 * T + 7) // 8)
         spr = int(_SDPA_SPLIT_OVERRIDE.get("mma_spr", 4))  # 4 simdgroups per row block: best occupancy on M4 Pro
         n_thr = 32 * (rp // 8) * spr
-        pm, pl, po = _make_gqa_mma_sdpa_kernel(kv_mode, rp, spr)(
+        pm, pl, po = _make_gqa_mma_sdpa_kernel(kv_mode, rp, spr, tree_mode)(
             inputs=ins,
             grid=(n_thr, 8 * n_splits, 1),
             threadgroup=(n_thr, 1, 1),
