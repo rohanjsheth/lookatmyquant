@@ -1859,6 +1859,33 @@ class DenseStage:
 
 # ----------------------------------------------------------------------------- Unified 1-Launch Multi-Format MoE
 
+def _stage_rtr4_in_tg(header: str, source: str, fids: tuple[int, ...], n_threads: int) -> tuple[str, str, str]:
+    """Move the 8 KB `rtr4` LUT (4096 halves, one lookup per weight) from device memory into threadgroup memory.
+
+    `rtr4` decodes one weight per random 12-bit-indexed lookup; served from device memory (L1) it ran at
+    ~55-65 GB/s on an M4 Pro vs ~130-150 GB/s for the threadgroup-staged `ht3`. Same values, bit-exact output.
+    Returns `(header, source, name_tag)`.
+    """
+    if 6 not in fids or not _MOE_STAGE_RTR4:
+        return header, source, ""
+    header = header.replace("const device half* lut_rtr4, ", "const threadgroup half* lut_rtr4, ")
+    anchor = "const uint m_rows = meta[0]"
+    i = source.index(anchor)
+    j = source.index("\n", i)
+    stage = (
+        f"\nthreadgroup half tg_rtr4[4096]; for (uint idx = tid; idx < 4096u; idx += {n_threads}u) tg_rtr4[idx] = lut_rtr4[idx];"
+        "\nthreadgroup_barrier(mem_flags::mem_threadgroup);"
+    )
+    source = source[:j] + stage + source[j:]
+    n_calls = source.count("lut_rtr4, y_ptr")
+    assert n_calls > 0, "rtr4 staging: no call sites found"
+    source = source.replace("lut_rtr4, y_ptr", "tg_rtr4, y_ptr")
+    return header, source, "_r4tg"
+
+
+_MOE_STAGE_RTR4 = True  # test hook: False keeps the device-memory rtr4 LUT
+
+
 @lru_cache(maxsize=64)
 def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: int, sg: int, n_rg: int = 1, lpr: int | None = None, stage_rtr: bool = False):
     """Unified 1-launch MoE kernel supporting ALL formats {ht1,ht2,ht3,rtr1..rtr4,nvfp4} and optional row-group splitting (`n_rg`).
@@ -2055,12 +2082,13 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         if has_nv:
             in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
         tag = "_".join(str(f) for f in fids)
+        _hdr, _src, _r4 = _stage_rtr4_in_tg("\n".join(H), "\n".join(L), fids, sg * 32)
         return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}",
+            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{_r4}",
             input_names=in_names,
             output_names=["y"],
-            header="\n".join(H),
-            source="\n".join(L),
+            header=_hdr,
+            source=_src,
         )
 
     # t1: ultra-fast half-warp c1 kernel (up to 8 active experts, sentinel-safe compaction)
@@ -2215,12 +2243,13 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
+    _hdr, _src, _r4 = _stage_rtr4_in_tg("\n".join(H), "\n".join(L), fids, sg * 32)
     return mx.fast.metal_kernel(
-        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}",
+        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}{_r4}",
         input_names=in_names,
         output_names=["y"],
-        header="\n".join(H),
-        source="\n".join(L),
+        header=_hdr,
+        source=_src,
     )
 
 
