@@ -1150,6 +1150,53 @@ def test_thinking_budget_cap_serial_and_dspark_parity() -> None:
             gen_mod.THINK_BREAK_TOKENS = old_brk
 
 
+def test_rht3072_sg8_and_dense_rtr4_tg() -> None:
+    """Verify rht_in_3072_gated_fast transpose_for_sg8 layout and DenseStage rtr4 TG staging are bit-exact."""
+    from runtime_mlx.inkling import fast_kernels as fk
+
+    rng = np.random.default_rng(1234)
+    signs = mx.array(rng.choice([-1.0, 1.0], (3072,)).astype(np.float32))
+    for T in (4, 6, 8):
+        attn = mx.array(rng.standard_normal((T, 3072)).astype(np.float32))
+        gate = mx.array(rng.standard_normal((T, 3072)).astype(np.float32))
+        plain = fk.rht_in_3072_gated_fast(attn, gate, signs, out_dtype=mx.float16, transpose_for_sg8=False)
+        tr = fk.rht_in_3072_gated_fast(attn, gate, signs, out_dtype=mx.float16, transpose_for_sg8=True)
+        mx.eval(plain, tr)
+        assert tr.shape == (1, 3072, 8), tr.shape
+        assert np.array_equal(np.array(tr[0, :, :T]).T, np.array(plain)), f"rht3072 transpose mismatch T={T}"
+        if T < 8:
+            assert np.all(np.array(tr[0, :, T:]) == 0), f"rht3072 zero-tail mismatch T={T}"
+
+    # Verify DenseStage rtr4 TG staging is bit-identical to device-memory rtr4 for T=1 and sg8 T=4..8
+    luts = {
+        "rtr2": mx.array(rng.standard_normal((4096,)).astype(np.float16)),
+        "rtr3": mx.array(rng.standard_normal((4096,)).astype(np.float16)),
+        "rtr4": mx.array(rng.standard_normal((4096,)).astype(np.float16)),
+    }
+    fast_luts = fk.build_fast_luts(luts)
+    items = [
+        {"fmt": "rtr4", "m": 64, "codes": rng.integers(0, 1 << 32, (64, (2304 * 4) // 32), dtype=np.uint32), "scales": rng.uniform(0.1, 1.0, (64,)).astype(np.float16)},
+        {"fmt": "rtr3", "m": 64, "codes": rng.integers(0, 1 << 32, (64, (2304 * 3) // 32), dtype=np.uint32), "scales": rng.uniform(0.1, 1.0, (64,)).astype(np.float16)},
+    ]
+    st = fk.DenseStage(items, 2304, fast_luts)
+    assert st._stage_rtr4 and st._stage_rtr4_sg8
+    x1 = mx.array(rng.standard_normal((2, 1, 2304)).astype(np.float16))
+    xtr = mx.array(rng.standard_normal((2, 2304, 8)).astype(np.float16))
+    old_fast = fk._DENSE_STAGE_FAST
+    try:
+        fk._DENSE_STAGE_FAST = False
+        y1_ref = st.matmul_rotated_f16(x1, 1)
+        y6_ref = st.matmul_rotated_sg8_f16(xtr, T=6)
+        fk._DENSE_STAGE_FAST = True
+        y1_new = st.matmul_rotated_f16(x1, 1)
+        y6_new = st.matmul_rotated_sg8_f16(xtr, T=6)
+        mx.eval(y1_ref, y1_new, y6_ref, y6_new)
+        assert float(mx.max(mx.abs(y1_ref - y1_new))) == 0.0
+        assert float(mx.max(mx.abs(y6_ref - y6_new))) == 0.0
+    finally:
+        fk._DENSE_STAGE_FAST = old_fast
+
+
 def test_fast_kernels_suite() -> None:
     """Verify all H=2304 Apple Silicon fast Metal kernels against exact references."""
     from runtime_mlx.inkling.fast_kernels import _selftest
@@ -1175,6 +1222,7 @@ def main() -> None:
     test_nvfp4_unified_moe_all_modes()
     test_row_group_moe_and_f16_signs_in()
     test_thinking_budget_cap_serial_and_dspark_parity()
+    test_rht3072_sg8_and_dense_rtr4_tg()
     test_fast_kernels_suite()
     print("ALL INKLING MLX RUNTIME TESTS PASSED!", flush=True)
 

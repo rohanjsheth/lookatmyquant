@@ -333,12 +333,14 @@ def load_stack(args, need_drafter: bool):
 
 
 def _set_kernels(v: dict[str, Any]) -> None:
-    """Apply a variant's kernel toggles: mma (SDPA), rht (fused RHT-out), moe (0 = pre-retune M4 MoE dispatch)."""
+    """Apply a variant's kernel toggles: mma (SDPA), rht (fused RHT-out), moe (0 = pre-retune M4 MoE dispatch), dense, osg8."""
     from . import fast_kernels as fk
 
     _set_mma(v.get("mma"))
     fk._RHT_OUT_FAST = bool(v.get("rht", 1))
     fk._MSG_GATE_FAST = bool(v.get("fuse", 1))  # fused message gates + paired K/V RHT
+    fk._DENSE_STAGE_FAST = bool(v.get("dense", 1))  # lm_head M4 ntg + DenseStage rtr4 TG staging
+    fk._O_SG8_FAST = bool(v.get("osg8", 1))  # o_stage sg8 at 6<=T<=8 on M4
     fk._MOE_OVERRIDE.pop("legacy", None)
     if v.get("moe", 1) == 0:
         fk._MOE_OVERRIDE["legacy"] = 1

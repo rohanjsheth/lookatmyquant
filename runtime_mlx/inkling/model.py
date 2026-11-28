@@ -1734,8 +1734,13 @@ class PackedDecoderLayer:
         )
 
         # 5. Fused Gate*Attn + RHT-3072 -> O projection -> Post-Attn ShortConv4 (+ Residual)
-        o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16)
-        o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
+        use_o_sg8 = (6 <= T <= 8) and _is_m4() and _fk._O_SG8_FAST and (o_w_cached is None)
+        o_rot = rht_in_3072_gated_fast(attn_out, o_gate_raw, self.o_stage.signs_in, out_dtype=mx.float16, transpose_for_sg8=use_o_sg8)
+        o_out = (
+            self.o_stage.matmul_rotated_sg8_f16(o_rot, T=T)
+            if use_o_sg8
+            else self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
+        )
         if self.o_out_rot is not None:
             o_out = rht_out_fast(o_out, self.o_out_rot)
         pa_prev = cache.get_conv_prev(cache_slot, 2, 2304)

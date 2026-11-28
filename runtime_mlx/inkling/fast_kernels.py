@@ -994,9 +994,26 @@ def swiglu_rht_1152_fast(
     return (outs[0], outs[1]) if also_raw else outs[0]
 
 
-@lru_cache(maxsize=4)
-def _make_rht3072_gated_kernel(out_half: bool):
+_O_SG8_FAST = True
+_DENSE_STAGE_FAST = True
+
+
+@lru_cache(maxsize=16)
+def _make_rht3072_gated_kernel(out_half: bool, transpose_t: int = 0):
     ot = "half" if out_half else "float"
+    if transpose_t > 0:
+        zero_tail = (
+            f"if (t == 0u) {{ for (uint zt = {transpose_t}u; zt < 8u; zt++) out[base_col + zt] = ({ot})0.0f; }}"
+            if transpose_t < 8
+            else ""
+        )
+        store = f"""
+        const ulong base_col = (ulong)(a * 12u + c) * 8u;
+        out[base_col + t] = ({ot})(acc * INV_S);
+        {zero_tail}
+        """
+    else:
+        store = f"op[a * 12u + c] = ({ot})(acc * INV_S);"
     src = f"""
     const uint t = threadgroup_position_in_grid.y;
     const uint c = simdgroup_index_in_threadgroup; // 0..11
@@ -1040,25 +1057,27 @@ def _make_rht3072_gated_kernel(out_half: bool):
         float acc = 0.0f;
         #pragma unroll
         for (uint k = 0; k < 12u; k++) acc += zr[k] * br[k];
-        op[a * 12u + c] = ({ot})(acc * INV_S);
+        {store}
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"ink_rht3072_gated_{'h' if out_half else 'f'}",
+        name=f"ink_rht3072_gated_{'h' if out_half else 'f'}_tr{transpose_t}",
         input_names=["attn", "gate", "signs", "B"],
         output_names=["out"],
         source=src,
     )
 
 
-def rht_in_3072_gated_fast(attn_out: mx.array, gate_raw: mx.array, signs: mx.array, out_dtype=mx.float16) -> mx.array:
+def rht_in_3072_gated_fast(attn_out: mx.array, gate_raw: mx.array, signs: mx.array, out_dtype=mx.float16, transpose_for_sg8: bool = False) -> mx.array:
     T = int(attn_out.size) // 3072
-    kern = _make_rht3072_gated_kernel(out_dtype == mx.float16)
+    tr_t = T if transpose_for_sg8 else 0
+    kern = _make_rht3072_gated_kernel(out_dtype == mx.float16, tr_t)
+    out_shape = (1, 3072, 8) if transpose_for_sg8 else (T, 3072)
     return kern(
         inputs=[attn_out.reshape(-1), gate_raw.reshape(-1), signs.reshape(-1), _paley_b_flat(3072)],
         grid=(384, T, 1),
         threadgroup=(384, 1, 1),
-        output_shapes=[(T, 3072)],
+        output_shapes=[out_shape],
         output_dtypes=[out_dtype],
     )[0]
 
@@ -1090,6 +1109,10 @@ def _can_stage_rtr(fids: tuple[int, ...], threadgroup_bytes: int) -> bool:
     # Leave room for alignment and dummy tables under Metal's 32 KiB limit.
     count = sum(fid in fids for fid in (3, 4, 5))
     return bool(count and threadgroup_bytes + count * 8192 <= 31 * 1024 and not _has_mpp())
+
+
+def _can_stage_rtr4(fids: tuple[int, ...], threadgroup_bytes: int) -> bool:
+    return bool((6 in fids) and threadgroup_bytes + 8192 <= 31 * 1024 and not _has_mpp())
 
 
 def _rtr_params(staged: bool, rtr1_vec: int = 4) -> str:
@@ -1333,7 +1356,7 @@ def _emit_decode_ch16(
 # ----------------------------------------------------------------------------- Fused Multi-Matrix DenseStage
 
 @lru_cache(maxsize=128)
-def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int, sg: int, stage_rtr: bool = False):
+def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int, sg: int, stage_rtr: bool = False, stage_rtr4: bool = False):
     assert n % 256 == 0
     iters = n // 256
     has_ht1 = 0 in fids
@@ -1342,6 +1365,8 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
     has_rtr1 = 3 in fids
     has_rtr2 = 4 in fids
     has_rtr3 = 5 in fids
+    do_r4tg = bool(stage_rtr4 and 6 in fids)
+    r4_space = "threadgroup" if do_r4tg else "device"
 
     # Emit one clean inline helper per format so `switch (fid)` stays OUTSIDE the `for (it)` loop!
     H = [f"#define SG {sg}u\n#define RPS {rps}u\n#define TBLK {t_blk}u\n"]
@@ -1351,7 +1376,7 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
             f"inline void dstage_f{fid}("
             "const device half* xin, const device uint* mcodes, const device half* mscales, const device half* lv, "
             "const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, "
-            f"{_rtr_params(stage_rtr)}const device half* lut_rtr4, "
+            f"{_rtr_params(stage_rtr)}const {r4_space} half* lut_rtr4, "
             "device float* y, uint r0, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint hl) {"
         )
         ha("    float acc[RPS][TBLK];")
@@ -1419,7 +1444,9 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
     else:
         a("threadgroup half2 tg_ht3[1];")
     _emit_rtr_bindings(a, fids, "tid", sg * 32, stage_rtr)
-    if has_ht1 or has_ht2 or has_ht3 or stage_rtr:
+    if do_r4tg:
+        a(f"threadgroup half tg_rtr4[4096]; for (uint idx = tid; idx < 4096u; idx += {sg * 32}u) tg_rtr4[idx] = lut_rtr4[idx];")
+    if has_ht1 or has_ht2 or has_ht3 or stage_rtr or do_r4tg:
         a("threadgroup_barrier(mem_flags::mem_threadgroup);")
 
     a("uint tot_blocks = 0u;")
@@ -1438,14 +1465,15 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
     a("    const uint fid = d[0], m_rows = d[1], wpr = d[2], c_off = d[3], s_off = d[4], l_off = d[5], r_out_off = d[6], in_idx = d[7];")
     a("    const uint r0 = (gb - blk_base) * RPS;")
     a(f"    const device half* xin = x + (ulong)in_idx * TBLK * {n}u;")
+    r4_arg = "tg_rtr4" if do_r4tg else "lut_rtr4"
     a("    switch (fid) {")
     for fid in fids:
-        a(f"        case {fid}u: dstage_f{fid}(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;")
+        a(f"        case {fid}u: dstage_f{fid}(xin, codes + c_off, scales + s_off, levels + l_off, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, {r4_arg}, y, r0, m_rows, wpr, r_out_off, total_out, hl); break;")
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
     return mx.fast.metal_kernel(
-        name=f"ink_dstage_n{n}_f{tag}_t{t_blk}_r{rps}_s{sg}_rtr{int(stage_rtr)}",
+        name=f"ink_dstage_n{n}_f{tag}_t{t_blk}_r{rps}_s{sg}_rtr{int(stage_rtr)}_r4{int(do_r4tg)}",
         input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "meta"],
         output_names=["y"],
         header="\n".join(H),
@@ -1546,10 +1574,12 @@ def _make_dense_dequant_kernel(n: int, fids: tuple[int, ...], sg: int = 8, stage
 
 
 @lru_cache(maxsize=64)
-def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg: int = 32, stage_rtr: bool = False):
-    """DenseStage SIMD-group matrix multiply for T <= 8, with selectable RTR table layout."""
+def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg: int = 32, stage_rtr: bool = False, stage_rtr4: bool = False):
+    """DenseStage SIMD-group matrix multiply for T <= 8, with selectable RTR/RTR4 threadgroup table staging."""
     assert n % 32 == 0
     steps = n // 32
+    do_r4tg = bool(stage_rtr4 and 6 in fids)
+    r4_space = "threadgroup" if do_r4tg else "device"
     H = [
         "#include <metal_simdgroup_matrix>\n",
         f"#define SG {sg}u\n#define RB {rb}u\n",
@@ -1562,7 +1592,7 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
             f"inline void sg8_f{fid}("
             "const device half* xin, const device uint* mcodes, const device half* mscales, const device half* lv, "
             "const device half4* t_ht1, const device half4* t_ht2, const device half2* t_ht3, "
-            f"{_rtr_params(stage_rtr, rtr1_vec=2)}const device half* lut_rtr4, "
+            f"{_rtr_params(stage_rtr, rtr1_vec=2)}const {r4_space} half* lut_rtr4, "
             "device float* y, uint rbase, uint m_rows, uint wpr, uint r_out_off, uint total_out, uint t_out, uint lane) {"
         )
         ha("    const uint qid = lane / 4u, fm = (qid & 4u) + ((lane / 2u) % 4u), fn = (qid & 2u) * 2u + (lane % 2u) * 2u;")
@@ -1666,9 +1696,13 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
     a("const device half4* t_ht1 = (const device half4*)lut_ht1;")
     a("const device half4* t_ht2 = (const device half4*)lut_ht2;")
     a("const device half2* t_ht3 = (const device half2*)lut_ht3;")
-    _emit_rtr_bindings(a, fids, "simd * 32u + lane", sg * 32, stage_rtr, rtr1_vec=2)
-    if stage_rtr:
+    a("const uint tid = simd * 32u + lane;")
+    _emit_rtr_bindings(a, fids, "tid", sg * 32, stage_rtr, rtr1_vec=2)
+    if do_r4tg:
+        a(f"threadgroup half tg_rtr4[4096]; for (uint idx = tid; idx < 4096u; idx += {sg * 32}u) tg_rtr4[idx] = lut_rtr4[idx];")
+    if stage_rtr or do_r4tg:
         a("threadgroup_barrier(mem_flags::mem_threadgroup);")
+    r4_arg = "tg_rtr4" if do_r4tg else "lut_rtr4"
     a("uint tot_blocks = 0u, mat_blk_end[16];")
     a("for (uint mi = 0; mi < n_mats; mi++) { tot_blocks += (dims[mi*8u+1u] + (8u*RB) - 1u) / (8u*RB); mat_blk_end[mi] = tot_blocks; }")
     a("for (uint rb = tg; rb * SG < tot_blocks; rb += ntg) {")
@@ -1682,12 +1716,12 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
     a(f"    const device half* xin = x + (ulong)in_idx * {n * 8}u;")
     a("    switch (fid) {")
     for fid in fids:
-        a(f"        case {fid}u: sg8_f{fid}(xin, codes+c_off, scales+s_off, levels+l_off, t_ht1, t_ht2, t_ht3, tv_rtr1, tv_rtr2, tv_rtr3, lut_rtr4, y, rbase, m_rows, wpr, r_out_off, total_out, t_out, lane); break;")
+        a(f"        case {fid}u: sg8_f{fid}(xin, codes+c_off, scales+s_off, levels+l_off, t_ht1, t_ht2, t_ht3, tv_rtr1, tv_rtr2, tv_rtr3, {r4_arg}, y, rbase, m_rows, wpr, r_out_off, total_out, t_out, lane); break;")
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
     return mx.fast.metal_kernel(
-        name=f"ink_sg8_dstage_v2_n{n}_f{tag}_rb{rb}_sg{sg}_rtr{int(stage_rtr)}",
+        name=f"ink_sg8_dstage_v2_n{n}_f{tag}_rb{rb}_sg{sg}_rtr{int(stage_rtr)}_r4{int(do_r4tg)}",
         input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "lut_rtr4", "meta"],
         output_names=["y"],
         header="\n".join(H),
@@ -1749,6 +1783,9 @@ class DenseStage:
         ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
         self._stage_rtr = _can_stage_rtr(self.fids, ht_bytes)
         self._stage_rtr_sg8 = _can_stage_rtr(self.fids, 0)
+        rtr_bytes = 8192 * sum(fid in self.fids for fid in (3, 4, 5))
+        self._stage_rtr4 = _can_stage_rtr4(self.fids, ht_bytes + (rtr_bytes if self._stage_rtr else 0))
+        self._stage_rtr4_sg8 = _can_stage_rtr4(self.fids, rtr_bytes if self._stage_rtr_sg8 else 0)
         self._lut_args = _lut_inputs(fast_luts, staged=self._stage_rtr)
         self._lut_args_sg8 = _lut_inputs(fast_luts, staged=self._stage_rtr_sg8, sg8=True)
         mx.eval(self.codes, self.scales, self.levels, self.dims)
@@ -1777,14 +1814,19 @@ class DenseStage:
         sg: int | None = None,
         ntg: int | None = None,
     ) -> mx.array:
-        """Fast T=2..8 simdgroup_half8x8 path for QKV and 200K LM Head. Input layout: `[n_mats, n, 8]` half."""
+        """Fast T=2..8 simdgroup_half8x8 path for QKV, O, and 200K LM Head. Input layout: `[n_mats, n, 8]` half."""
         m4 = _is_m4()
+        fast = _DENSE_STAGE_FAST
         sg_limit = 32 if _has_mpp() else 8
         rb = 2 if rb is None else rb
         sg = min(sg_limit, (8 if m4 else sg_limit) if sg is None else sg)
         if ntg is None:
-            ntg = (20 if self.total_out > 10000 else 30) if m4 else 80
-        kern = _make_sg8_dense_stage_kernel(self.n, self.fids, rb=rb, sg=sg, stage_rtr=self._stage_rtr_sg8)
+            if m4:
+                ntg = (320 if fast else 20) if self.total_out > 10000 else 30
+            else:
+                ntg = 80
+        stage_rtr4 = bool(self._stage_rtr4_sg8 and fast)
+        kern = _make_sg8_dense_stage_kernel(self.n, self.fids, rb=rb, sg=sg, stage_rtr=self._stage_rtr_sg8, stage_rtr4=stage_rtr4)
         mt = _u32(self.total_out, self.n_mats, ntg, T)
         return kern(
             inputs=[x_rot_tr_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args_sg8, mt],
@@ -1796,17 +1838,19 @@ class DenseStage:
 
     def matmul_rotated_f16(self, x_rot_f16: mx.array, T: int, W_cached: mx.array | None = None) -> mx.array:
         """Execute `x_rot_f16` (shape `[n_mats, T, n]` or `[T, n]` for n_mats==1) -> `float32[T, total_out]`."""
+        fast = _DENSE_STAGE_FAST
+        stage_rtr4 = bool(self._stage_rtr4 and fast)
         if T == 1:
             if _is_m4():
                 if self.total_out > 10000:
-                    rps, sg, ntg = 2, 4, 60
+                    rps, sg, ntg = (2, 8, 640) if fast else (2, 4, 60)
                 elif self.total_out <= 3072:
                     rps, sg, ntg = 2, 4, 160
                 else:
                     rps, sg, ntg = 1, 4, 160
             else:
                 rps, sg, ntg = (2, 4, 160) if self.total_out <= 3072 else (2, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr)
+            kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, stage_rtr4=stage_rtr4)
             mt = _u32(self.total_out, self.n_mats, ntg)
             return kern(
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
@@ -1817,7 +1861,7 @@ class DenseStage:
             )[0]
         if T <= 8:
             rps, sg, ntg = (2, 4, 40) if (_is_m4() and self.total_out <= 3072) else (1, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, T, rps=rps, sg=sg, stage_rtr=self._stage_rtr)
+            kern = _make_dense_stage_kernel(self.n, self.fids, T, rps=rps, sg=sg, stage_rtr=self._stage_rtr, stage_rtr4=stage_rtr4)
             mt = _u32(self.total_out, self.n_mats, ntg)
             return kern(
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
